@@ -128,6 +128,46 @@ async def test_oneshot_writes_one_complete_audio_stream() -> None:
 
 
 @pytest.mark.asyncio
+async def test_oneshot_sends_first_audio_before_synthesizing_the_next_sentence() -> None:
+    class CheckOrderBackend(_FakeBackend):
+        async def synthesize(self, text: str, *, voice_name: str | None) -> SynthesisResult:
+            if self.calls:
+                assert [event.type for event in handler.events] == ["audio-start", "audio-chunk"]
+            return await super().synthesize(text, voice_name=voice_name)
+
+    backend = CheckOrderBackend()
+    handler = _Handler(backend)
+    await handler.handle_event(
+        Synthesize(
+            text="First sentence! Another sentence.", voice=SynthesizeVoice(name="default")
+        ).event()
+    )
+    assert backend.calls == [("First sentence!", "default"), ("Another sentence.", "default")]
+    assert [event.type for event in handler.events] == [
+        "audio-start",
+        "audio-chunk",
+        "audio-chunk",
+        "audio-stop",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_first_audio_timing_is_per_request_and_omits_the_transcript(caplog) -> None:
+    caplog.set_level("DEBUG", logger="thtts.handler")
+    handler = _Handler(_FakeBackend())
+    await handler.handle_event(SynthesizeStart().event())
+    await handler.handle_event(SynthesizeChunk(text="private! second!").event())
+    await asyncio.wait_for(handler._stream_queue.join(), 1)
+    await handler.handle_event(SynthesizeStop().event())
+    await handler.handle_event(Synthesize(text="private!").event())
+    timings = [msg for msg in caplog.messages if msg.startswith("First audio")]
+    assert len(timings) == 2
+    assert "mode=stream input_done=False" in timings[0]
+    assert "mode=oneshot input_done=True" in timings[1]
+    assert all("text_to_audio_ms=" in msg and "private" not in msg for msg in timings)
+
+
+@pytest.mark.asyncio
 async def test_streaming_short_terminated_text_uses_one_audio_stream() -> None:
     backend = _FakeBackend()
     handler = _Handler(backend)
@@ -273,6 +313,21 @@ async def test_disconnect_cancels_idle_flush_task() -> None:
     await handler.disconnect()
     await asyncio.sleep(0)
     assert handler.events == []
+
+
+@pytest.mark.asyncio
+async def test_formatting_chunks_do_not_restart_a_pending_speech_timer() -> None:
+    backend = _FakeBackend()
+    handler = _Handler(backend)
+    await handler.handle_event(SynthesizeStart().event())
+    await handler.handle_event(SynthesizeChunk(text="เรียบร้อยครับ").event())
+    timer = handler._idle_task
+    assert timer is not None
+    for decoration in ("", " ", "😊", "\u200b", " "):
+        await handler.handle_event(SynthesizeChunk(text=decoration).event())
+        assert handler._idle_task is timer
+    await handler.handle_event(SynthesizeStop().event())
+    assert backend.calls == [("เรียบร้อยครับ", None)]
 
 
 @pytest.mark.asyncio

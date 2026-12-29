@@ -54,6 +54,7 @@ sensor units in Thai, including in mixed-language messages. Examples follow.
 | `20–31℃` | ยี่สิบ ถึง สามสิบเอ็ด องศาเซลเซียส |
 | `≥65%` | มากกว่าหรือเท่ากับ หกสิบห้า เปอร์เซ็นต์ |
 | `07:05 น.` | เจ็ด นาฬิกา ห้า นาที |
+| `5 ม.ค.` | ห้า มกราคม |
 | `฿1,000` | หนึ่งพัน บาท |
 | `16 µg/m³` | สิบหก ไมโครกรัมต่อลูกบาศก์เมตร |
 | `12 km/h` | สิบสอง กิโลเมตรต่อชั่วโมง |
@@ -90,21 +91,37 @@ discovery response with:
 thtts-healthcheck --host 127.0.0.1 --port 10200
 ```
 
-The service supports both one-shot `synthesize` and
-`synthesize-start`/`synthesize-chunk`/`synthesize-stop`. Text-input streaming
-sends audio as each segment finishes.
-A streamed request has no artificial leading silence and produces one
-`audio-start`/`audio-stop` pair when it generated audio.
+### When speech starts
+
+With `synthesize-start`/`synthesize-chunk`/`synthesize-stop`, THTTS can send
+audio while the client is still sending text. An unambiguous sentence ending
+starts synthesis immediately. A clause break such as a comma can start a
+longer reply early. THTTS also recognizes Thai endings such as `ครับ` and
+`ค่ะ` when the next word follows a space or after a 220 ms pause. A pause
+inside a word or a decimal such as `28.` leaves it buffered for more text.
+
+Both streamed and one-shot `synthesize` requests send audio as each segment
+finishes. Each model generates a whole segment before sending its first
+packet. There is no artificial leading silence, and all segments share one
+`audio-start`/`audio-stop` pair when audio is generated.
+
+Home Assistant may buffer text before sending it, and some one-shot clients
+wait for `audio-stop` before playing. To check the server's part of the delay,
+set `THTTS_LOG_LEVEL=DEBUG`. The `First audio` log measures the time from the
+first text to synthesis and to the first audio packet. `input_done=False`
+means THTTS sent audio before receiving `synthesize-stop`.
 
 The service buffers up to four pending segments per stream. If text arrives
 faster than the model can speak, it waits for space and keeps the segments in
 order. This limit is separate from the backend queue for competing requests.
-At the target length the splitter prefers spaces and Thai word boundaries.
-It keeps numbers and units together across incoming chunks, up to the
-configured maximum segment length. An idle flush releases complete phrases
+At the target length the splitter prefers phrase breaks before words such
+as `และ` or `and`. It keeps numbered list markers with their items and
+recognizes common abbreviations such as `ดร.`, `Dr.` and `p.m.`.
+Numbers and units stay together across incoming chunks up to the configured
+maximum segment length. An idle flush releases complete phrases
 at whitespace and holds unfinished readings for more text or the final stop.
-After a space at the end of Thai text, the splitter waits for the next
-character in case it is the repetition mark `ๆ`.
+If a Thai repetition mark `ๆ` arrives after a phrase was sent during a
+pause, THTTS repeats the last syllable in the next segment.
 
 A stream reserves one request slot when its first segment is ready. The
 queue deadline applies to the first wait for the model. Subsequent segments
@@ -149,7 +166,7 @@ backend values are accepted only for this compatibility release.
 | `THTTS_F5_SPEED` | `1.0` | `THTTS_SPEED`, `THTTS_SPEAK_SPEED` |
 | `THTTS_F5_NFE_STEPS` | `24` | `THTTS_NFE_STEPS`; set `32` to retain the previous sampling/quality setting. |
 | `THTTS_VOICES_FILE` | unset | `THTTS_VOICES_YAML` |
-| `THTTS_STREAM_IDLE_FLUSH_MS` | `600` | `THTTS_MAX_WAIT_MS` |
+| `THTTS_STREAM_IDLE_FLUSH_MS` | `220` | `THTTS_MAX_WAIT_MS` |
 | `THTTS_STREAM_IDLE_TIMEOUT_SECONDS` | `30` | Release a reservation after this long waiting for a segment. Disconnect if a socket write stalls for this long. |
 | `THTTS_STREAM_MIN_SEGMENT_CHARS` | `15` | `THTTS_MIN_SENT_CHARS` |
 | `THTTS_STREAM_TARGET_CHARS` | `48` | New; formerly hard-coded. |

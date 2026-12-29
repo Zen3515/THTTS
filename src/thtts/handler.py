@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import time
 from collections.abc import Iterable
 from typing import Any
 
@@ -57,6 +58,7 @@ class TtsEventHandler(AsyncEventHandler):
         self._segmenter: TextSegmenter | None = None
         self._audio_started = False
         self._audio_sample_rate: int | None = None
+        self._first_text_at: float | None = None
         self._idle_task: asyncio.Task[None] | None = None
         self._stream_queue: asyncio.Queue[str | None] | None = None
         self._stream_worker: asyncio.Task[None] | None = None
@@ -125,6 +127,13 @@ class TtsEventHandler(AsyncEventHandler):
     async def disconnect(self) -> None:
         await self._reset()
 
+    def _new_segmenter(self) -> TextSegmenter:
+        return TextSegmenter(
+            minimum_chars=self._stream_settings.min_segment_chars,
+            target_chars=self._stream_settings.target_chars,
+            maximum_chars=self._stream_settings.max_segment_chars,
+        )
+
     async def _handle_oneshot(self, synthesize: Synthesize) -> bool:
         async with self._state_lock:
             if self._streaming:
@@ -134,15 +143,16 @@ class TtsEventHandler(AsyncEventHandler):
                 )
                 return True
             voice_name = synthesize.voice.name if synthesize.voice else None
-            try:
-                result = await self._backend.synthesize(
-                    synthesize.text or "", voice_name=voice_name
-                )
-            except BackendError:
-                raise
-            except Exception:
-                raise BackendError("TTS synthesis failed") from None
-            await self._write_result(result)
+            self._first_text_at = time.monotonic()
+            segments = self._new_segmenter().final_flush(synthesize.text)
+            # Keep one admission for the entire reply, including later
+            # sentences that haven't been synthesized when playback begins.
+            reservation = (
+                self._backend.reserve_stream() if len(segments) > 1 else contextlib.nullcontext()
+            )
+            async with reservation:
+                for text in segments:
+                    await self._synthesize_segment(text, voice_name)
             # HA's one-shot reader waits for audio-stop even for empty audio.
             await self._send_event(AudioStop().event())
             await self._reset_audio_state()
@@ -159,11 +169,7 @@ class TtsEventHandler(AsyncEventHandler):
             self._stream_closing = False
             self._stream_failure = None
             self._voice_name = start.voice.name if start.voice else None
-            self._segmenter = TextSegmenter(
-                minimum_chars=self._stream_settings.min_segment_chars,
-                target_chars=self._stream_settings.target_chars,
-                maximum_chars=self._stream_settings.max_segment_chars,
-            )
+            self._segmenter = self._new_segmenter()
             await self._reset_audio_state()
             self._stream_queue = asyncio.Queue(maxsize=_MAX_PENDING_STREAM_SEGMENTS)
             self._stream_worker = asyncio.create_task(
@@ -183,9 +189,28 @@ class TtsEventHandler(AsyncEventHandler):
                 # Stay in stream mode until stop so the full-text mirror can't
                 # replay an already partially spoken request.
                 return True
+            if not chunk.text:
+                return True
+            received_at = time.monotonic()
+            previous = self._segmenter.pending_text
+            segments = self._segmenter.add(chunk.text)
+            pending = self._segmenter.pending_text
+            if not segments and previous == pending:
+                return True
+            if (
+                not segments
+                and self._idle_task is not None
+                and not self._idle_task.done()
+                and previous.rstrip() == pending.rstrip()
+            ):
+                # Spaces can complete a word, but shouldn't restart an
+                # already running timer for the same spoken text.
+                return True
+            if not self._audio_started and self._first_text_at is None:
+                self._first_text_at = received_at
             await self._cancel_idle_task()
-            await self._queue_stream_segments(self._segmenter.add(chunk.text or ""))
-            if self._stream_failure is None and self._segmenter.pending_text:
+            await self._queue_stream_segments(segments)
+            if self._stream_failure is None and pending:
                 self._idle_task = asyncio.create_task(self._idle_flush())
         return True
 
@@ -279,8 +304,7 @@ class TtsEventHandler(AsyncEventHandler):
                             # A client waiting to send its first word uses no capacity.
                             await request.enter_async_context(self._backend.reserve_stream())
                             admitted = True
-                        result = await self._backend.synthesize(text, voice_name=voice_name)
-                        await self._write_result(result)
+                        await self._synthesize_segment(text, voice_name)
                     finally:
                         queue.task_done()
         except ConnectionError:
@@ -290,6 +314,16 @@ class TtsEventHandler(AsyncEventHandler):
             # failure before yielding, and never expose source text in errors.
             self._stream_failure = err if isinstance(err, BackendError) else BackendError()
             await self._write_backend_error(self._stream_failure)
+
+    async def _synthesize_segment(self, text: str, voice_name: str | None) -> None:
+        started = time.monotonic()
+        try:
+            result = await self._backend.synthesize(text, voice_name=voice_name)
+        except BackendError:
+            raise
+        except Exception:
+            raise BackendError("TTS synthesis failed") from None
+        await self._write_result(result, started, len(text))
 
     async def _write_backend_error(self, error: BackendError) -> None:
         if isinstance(error, BackendBusyError):
@@ -302,7 +336,9 @@ class TtsEventHandler(AsyncEventHandler):
             _LOGGER.error("TTS backend failed")
             await self._write_error("TTS synthesis failed", "tts-stream-failed")
 
-    async def _write_result(self, result: SynthesisResult) -> None:
+    async def _write_result(
+        self, result: SynthesisResult, started: float, segment_chars: int
+    ) -> None:
         waveform = np.asarray(result.waveform, dtype=np.float32)
         if waveform.ndim != 1:
             raise BackendError("TTS backend returned non-mono audio")
@@ -326,6 +362,17 @@ class TtsEventHandler(AsyncEventHandler):
             await self._send_event(
                 AudioChunk(rate=result.sample_rate, width=2, channels=1, audio=payload).event()
             )
+            if self._first_text_at is not None:
+                _LOGGER.debug(
+                    "First audio mode=%s input_done=%s chars=%d "
+                    "text_to_synthesis_ms=%.0f text_to_audio_ms=%.0f",
+                    "stream" if self._streaming else "oneshot",
+                    self._stream_closing or not self._streaming,
+                    segment_chars,
+                    (started - self._first_text_at) * 1000,
+                    (time.monotonic() - self._first_text_at) * 1000,
+                )
+                self._first_text_at = None
 
     async def _cancel_idle_task(self) -> None:
         task = self._idle_task
@@ -339,6 +386,7 @@ class TtsEventHandler(AsyncEventHandler):
     async def _reset_audio_state(self) -> None:
         self._audio_started = False
         self._audio_sample_rate = None
+        self._first_text_at = None
 
     async def _cancel_worker(self) -> None:
         worker = self._stream_worker

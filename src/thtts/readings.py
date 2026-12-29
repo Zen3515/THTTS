@@ -136,6 +136,14 @@ _ISO_DATE = re.compile(r"(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)")
 _MONTHS = (
     "มกราคม กุมภาพันธ์ มีนาคม เมษายน พฤษภาคม มิถุนายน กรกฎาคม สิงหาคม กันยายน ตุลาคม พฤศจิกายน ธันวาคม"
 ).split()
+_MONTH_NAMES = dict(
+    zip(
+        "ม.ค. ก.พ. มี.ค. เม.ย. พ.ค. มิ.ย. ก.ค. ส.ค. ก.ย. ต.ค. พ.ย. ธ.ค.".split(), _MONTHS, strict=True
+    )
+)
+_SHORT_DATE = re.compile(
+    rf"(?<![\d.])(?P<day>0?[1-9]|[12]\d|3[01]) *(?P<month>{_unit_pattern(list(_MONTH_NAMES))})"
+)
 _MONEY = {"฿": "บาท", "$": "ดอลลาร์", "€": "ยูโร", "£": "ปอนด์"}
 _EXPLICIT_BAHT = re.compile(rf"฿ *([+−-]?{NUMBER}) *บาท")
 _PRICE = re.compile(rf"(?<!\d)([฿$€£]) *([+−-]?{NUMBER})")
@@ -170,36 +178,51 @@ _SYMBOL = re.compile(r">=|<=|(?<=\d) *(?::|[xX*]) *(?=\d)|[/฿$€£+−±×÷=
 # Include unfinished prefixes since the next chunk may complete a unit,
 # e.g. "16 µg / m" + "³". Spaces after a number or unit can still be
 # followed by a unit or range. Keep them until there is more context.
-_THAI_ABBREVIATIONS = [unit for unit in _UNITS if "." in unit]
-_UNIT_PREFIX = _unit_pattern(
+_THAI_ABBREVIATIONS = [unit for unit in _UNITS if "." in unit] + list(_MONTH_NAMES)
+_ABBREVIATION_PREFIX = _unit_pattern(
     list({unit[:i] for unit in _THAI_ABBREVIATIONS for i in range(1, len(unit) + 1)})
 )
-_ABBREVIATION = re.compile(rf"(?<=\d) *(?:{_UNIT_PREFIX}|น\.)")
+_AFTER_NUMBER = re.compile(rf"(?<=\d) *(?:{_ABBREVIATION_PREFIX})")
+# Keep titles, initials and numbered list markers with their following words.
+# Include a single initial at the end of a chunk ("p." + "m.").
+_NONTERMINAL = re.compile(
+    r"\A[ \t]*\d{1,3}\.(?= )"
+    r"|(?<![A-Za-z\d°])(?:(?i:dr|mrs?|ms|prof)\.|(?:[A-Za-z]\.){2,}|[A-Za-z]\.(?=[A-Za-z]|\Z))"
+    r"|(?<![ก-๎])(?:ดร\.|กทม\.|รพ\.|[พค]\.(?:ศ\.?|\Z)|น\.(?:ส\.?|\Z))"
+)
+# The Thai word tokenizer can put a boundary inside a spoken number,
+# for example between ยี่สิบ and แปด in a weather report.
+_THAI_NUMBER_WORDS = re.compile(
+    r"(?:ศูนย์|หนึ่ง|สอง|สาม|สี่|ห้า|หก|เจ็ด|แปด|เก้า|สิบ|ยี่|เอ็ด|ร้อย|พัน|หมื่น|แสน|ล้าน|จุด){2,}"
+)
 _STREAM_EXPRESSION = re.compile(
     r"(?:[฿$€£] *)?(?:[+−–—-] *)?\.?\d[\d.,:]*"
     r"(?: *[-–—xX*:/=+×÷−] *[฿$€£]? *[+−-]?[\d.,:]*)*"
-    rf" *(?:° *[CcFf]?|[℃℉‰฿$€£]|%[RH]*|น\.?|บ(?:า(?:ท)?)?|{_UNIT_PREFIX}|"
+    rf" *(?:° *[CcFf]?|[℃℉‰฿$€£]|%[RH]*|น\.?|บ(?:า(?:ท)?)?|{_ABBREVIATION_PREFIX}|"
     r"[a-zA-Zµ]+\^?[²³23]?(?: */ *[a-zA-Z]*\^?[²³23]?)?)?"
     r"(?: *[-–—] *[+−-]?)? *"
 )
 _PENDING_PREFIX = re.compile(r"(?:[฿$€£°−–—+-] *\.?|0\d{1,2}[- ]\d{0,3}(?:[- ]\d{0,4})?)\Z")
 
 
-def mask_unit_periods(text: str) -> str:
-    """Mask Thai unit dots for sentence detection without changing offsets."""
+def mask_nonterminal_periods(text: str) -> str:
+    """Ignore internal dots for sentence detection without changing offsets."""
     text = re.sub(r"[^\S\n]", " ", text)
-    return _ABBREVIATION.sub(lambda match: match[0].replace(".", " "), text)
+    for pattern in (_NONTERMINAL, _AFTER_NUMBER):
+        text = pattern.sub(lambda match: match[0].replace(".", " "), text)
+    return text
 
 
-def protected_cuts(text: str) -> set[int]:
+def protected_cuts(text: str, *, hold_for_repeat: bool = True) -> set[int]:
     """Offsets where a stream break could change a number or unit reading."""
     text = re.sub(r"[^\S\n]", " ", text.translate(_ALIASES))
     cuts = set()
     # Keep ๆ attached across spaces. At the end of an incoming chunk a
     # trailing space may still be followed by this Thai repetition mark.
     for match in re.finditer(r"(?<=[ก-๎]) +(?:ๆ|\Z)", text):
-        cuts.update(range(match.start(), match.end()))
-    for pattern in (_STREAM_EXPRESSION, _PHONE, _PENDING_PREFIX):
+        if hold_for_repeat or match[0].endswith("ๆ"):
+            cuts.update(range(match.start(), match.end()))
+    for pattern in (_STREAM_EXPRESSION, _PHONE, _PENDING_PREFIX, _THAI_NUMBER_WORDS):
         for match in pattern.finditer(text):
             cuts.update(range(match.start() + 1, match.end()))
             # The next digit starts a second match for "20°C - 30°C".
@@ -208,6 +231,11 @@ def protected_cuts(text: str) -> set[int]:
             # A following word confirms that this space is safe to use.
             elif match[0].endswith(" ") and match.end() < len(text):
                 cuts.discard(match.end() - 1)
+    for match in _NONTERMINAL.finditer(text):
+        end = match.end()
+        while end < len(text) and text[end] == " ":
+            end += 1
+        cuts.update(range(match.start() + 1, end + 1))
     return cuts
 
 
@@ -258,6 +286,8 @@ def expand_readings(text: str, *, compact_decimals: bool = False) -> str:
     text = _CLOCK.sub(_read_clock, text)
     text = _PHONE.sub(lambda m: re.sub(r"[- ]", "", m[0]), text)
     text = _ISO_DATE.sub(_read_date, text)
+    # Expand dates before the unit matcher can read the ม. in ม.ค. as metres.
+    text = _SHORT_DATE.sub(lambda m: f"{int(m['day'])} {_MONTH_NAMES[m['month']]} ", text)
     if "=" in text:
         text = _EQUATION.sub(lambda m: m[0].replace("-", "−"), text)
     # Keep the written unit in ฿50 บาทครับ, including any attached Thai text.

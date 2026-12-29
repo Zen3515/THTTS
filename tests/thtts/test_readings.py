@@ -90,6 +90,27 @@ def test_thai_readings(raw, spoken):
     assert preprocess_f5_text(raw) == spoken
 
 
+def test_thai_months_are_read_before_measurements_even_across_pauses():
+    short = "ม.ค. ก.พ. มี.ค. เม.ย. พ.ค. มิ.ย. ก.ค. ส.ค. ก.ย. ต.ค. พ.ย. ธ.ค.".split()
+    full = (
+        "มกราคม กุมภาพันธ์ มีนาคม เมษายน พฤษภาคม มิถุนายน กรกฎาคม สิงหาคม กันยายน ตุลาคม พฤศจิกายน ธันวาคม"
+    ).split()
+    for abbreviation, month in zip(short, full, strict=True):
+        message = f"นัดวันที่ ๕ {abbreviation} เวลา 14.30 น."
+        expected = f"นัดวันที่ ห้า {month} เวลา สิบสี่ นาฬิกา สามสิบ นาที"
+        assert preprocess_f5_text(message) == expected
+        segmenter = TextSegmenter(3, 8, 64)
+        parts = []
+        for char in message:
+            parts.extend(segmenter.add(char))
+            parts.extend(segmenter.idle_flush())
+        parts.extend(segmenter.final_flush())
+        spoken = "".join(preprocess_f5_text(part) for part in parts)
+        assert spoken.replace(" ", "") == expected.replace(" ", "")
+
+    assert preprocess_f5_text("ระยะ 5 ม.") == "ระยะ ห้า เมตร"
+
+
 @pytest.mark.parametrize(
     "raw",
     [

@@ -18,7 +18,7 @@ def test_defaults_are_safe_and_canonical() -> None:
     assert settings.port == 10200
     assert settings.max_concurrent_syntheses == 1
     assert settings.max_queued_syntheses == 2
-    assert settings.stream.idle_flush_ms == 600
+    assert settings.stream.idle_flush_ms == 220
     assert settings.f5.nfe_steps == 24
     assert settings.deprecations == ()
 

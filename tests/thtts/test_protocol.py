@@ -152,6 +152,35 @@ async def test_malformed_stream_closes_once_and_accepts_the_next_request() -> No
 
 
 @pytest.mark.asyncio
+async def test_tcp_sends_thai_audio_during_a_pause_before_more_text_or_stop() -> None:
+    server, port = await _start_server()
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+
+    async def receive(expected: str) -> None:
+        event = await asyncio.wait_for(async_read_event(reader), 2)
+        assert event is not None and event.type == expected
+        if expected == "audio-chunk":
+            assert event.payload == b"\x00\x00\xff\x3f"
+
+    try:
+        await async_write_event(SynthesizeStart().event(), writer)
+        await async_write_event(SynthesizeChunk(text="เรียบร้อยครับ").event(), writer)
+        # Withhold the rest until real PCM has arrived over the socket.
+        await receive("audio-start")
+        await receive("audio-chunk")
+        await async_write_event(SynthesizeChunk(text=" เปิดไฟให้แล้ว").event(), writer)
+        await async_write_event(Synthesize(text="เรียบร้อยครับ เปิดไฟให้แล้ว").event(), writer)
+        await async_write_event(SynthesizeStop().event(), writer)
+        await receive("audio-chunk")
+        await receive("audio-stop")
+        await receive("synthesize-stopped")
+    finally:
+        writer.close()
+        await writer.wait_closed()
+        await _stop_server(server)
+
+
+@pytest.mark.asyncio
 async def test_tcp_home_assistant_streaming_sequence_does_not_duplicate_audio() -> None:
     """Accept HA's legacy complete-text mirror within a streaming request."""
 

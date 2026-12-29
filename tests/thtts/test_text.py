@@ -14,11 +14,102 @@ def test_explicit_terminator_flushes_short_target_segment() -> None:
     assert segmenter.pending_text == ""
 
 
+def test_abbreviations_and_list_numbers_do_not_become_separate_utterances() -> None:
+    for sentence in (
+        "Dr. Smith arrives at 8 p.m. today.",
+        "The U.S. office is open.",
+        "1. ปิดไฟห้องครัว!",
+        "นัด ดร. สมชาย วันที่ 5 ม.ค. พ.ศ. 2569!",
+    ):
+        segmenter = TextSegmenter(15, 48, 180)
+        assert segmenter.final_flush(sentence) == [sentence]
+        assert [s for char in sentence for s in segmenter.add(char)] == [sentence]
+        assert segmenter.final_flush() == []
+
+    assert segmenter.final_flush("1. Turn off the fan.\n2. Open the window.") == [
+        "1. Turn off the fan.",
+        "2. Open the window.",
+    ]
+    assert segmenter.add("ขอแสดงความเคารพ. ") == ["ขอแสดงความเคารพ."]
+
+
+def test_stream_leaves_a_phrase_instead_of_a_single_word_at_the_target() -> None:
+    for opening, rest in (
+        ("Turn on the living room light", "and the front door."),
+        ("อุณหภูมิภายในบ้านอยู่ที่ 23.5°C", "และความชื้น 54% ครับ"),
+    ):
+        segmenter = TextSegmenter(15, 48, 180)
+        text = f"{opening} {rest}"
+        assert [part for c in text[:48] for part in segmenter.add(c)] == [opening]
+        assert segmenter.add(text[48:]) + segmenter.final_flush() == [rest]
+
+
+def test_invisible_characters_do_not_break_units_or_hide_thai_endings() -> None:
+    segmenter = TextSegmenter(15, 48, 180)
+    message = "ความเร็ว 60 ก\u200bม./ชม. ครั\ufeffบ ✅"
+    parts = [part for char in message for part in segmenter.add(char)]
+    assert parts == []
+    assert segmenter.idle_flush() == ["ความเร็ว 60 กม./ชม. ครับ"]
+    assert segmenter.final_flush() == []
+    assert segmenter.add("28°C🌡️") == []
+    assert segmenter.final_flush("30°C") == ["28°C 30°C"]
+
+
 def test_unterminated_short_text_waits_until_final_flush() -> None:
     segmenter = TextSegmenter(minimum_chars=15, target_chars=48, maximum_chars=180)
     assert segmenter.add("สวัสดี") == []
     assert segmenter.idle_flush() == []
     assert segmenter.final_flush() == ["สวัสดี"]
+
+
+def test_idle_flush_accepts_short_thai_endings_and_preserves_late_repetition() -> None:
+    for text in ("เรียบร้อยครับ", "เสร็จแล้วค่ะ", "ได้ครับผม", "รอสักครู่นะคะ", "ได้ไหมคะ"):
+        segmenter = TextSegmenter(15, 48, 180)
+        assert segmenter.add(text) == []
+        assert segmenter.idle_flush() == [text]
+        assert segmenter.idle_flush() == []
+        assert segmenter.add(" ") == []
+        parts = segmenter.add("ๆ!") + segmenter.final_flush()
+        assert text + "".join(map(preprocess_f5_text, parts)) == preprocess_f5_text(text + " ๆ!")
+
+
+def test_idle_thai_period_allows_a_later_decimal_without_speaking_a_dot() -> None:
+    segmenter = TextSegmenter(15, 48, 180)
+    assert segmenter.add("คำตอบสั้น.") == []
+    assert segmenter.idle_flush() == ["คำตอบสั้น"]
+    assert segmenter.final_flush() == []
+    assert segmenter.add("ปริมาณน้ำฝนประมาณ.") == []
+    assert segmenter.idle_flush() == ["ปริมาณน้ำฝนประมาณ"]
+    assert segmenter.add("5 มม./ชม.!") == [".5 มม./ชม.!"]
+
+
+def test_stream_starts_at_a_confirmed_clause_before_the_length_target() -> None:
+    segmenter = TextSegmenter(15, 48, 180)
+    assert segmenter.add("เรียบร้อยครับ ") == []
+    assert segmenter.add("ตอนนี้") == ["เรียบร้อยครับ"]
+    assert segmenter.final_flush() == ["ตอนนี้"]
+    assert segmenter.add("The kitchen light is on,") == ["The kitchen light is on,"]
+    assert segmenter.add(" the total is now 1,") == []
+    assert segmenter.add("234.50 baht!") == ["the total is now 1,234.50 baht!"]
+
+
+def test_long_terminated_chunk_uses_an_early_break_and_preserves_the_rest() -> None:
+    first = "เปิดไฟห้องนั่งเล่นให้แล้วครับ"
+    last = "ตอนนี้อุณหภูมิภายในห้องอยู่ที่ยี่สิบแปดองศาเซลเซียส!"
+    segmenter = TextSegmenter(15, 48, 180)
+    parts = segmenter.add(f"{first} {last}")
+    assert parts == [first, last]
+    assert segmenter.final_flush() == []
+    assert segmenter.final_flush(f"{first} {last[:-1]}") == [first, last[:-1]]
+
+
+def test_target_does_not_split_spoken_thai_numbers() -> None:
+    text = "ตอนนี้อุณหภูมิภายในห้องอยู่ที่ยี่สิบแปดองศาเซลเซียส"
+    segmenter = TextSegmenter(15, 48, 180)
+    parts = segmenter.add(text) + segmenter.final_flush()
+    assert len(parts) > 1
+    assert any("ยี่สิบแปด" in part for part in parts)
+    assert "".join(parts) == text
 
 
 def test_segmenter_buffers_across_transport_chunks() -> None:
@@ -98,6 +189,7 @@ def test_thai_repeat_mark_survives_pause_at_space_and_target() -> None:
     for target in (len(prefix), 48):
         segmenter = TextSegmenter(15, target, 180)
         parts = segmenter.add(prefix) + segmenter.idle_flush()
+        assert parts == [prefix.strip()]
         parts += segmenter.add(sentence[len(prefix) :]) + segmenter.final_flush()
         assert all(not p.startswith("ๆ") for p in parts)
         assert "เร็วเร็ว" in "".join(preprocess_f5_text(p) for p in parts)

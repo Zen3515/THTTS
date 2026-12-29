@@ -22,3 +22,13 @@ jobs:
       - run: uv run ruff check src/thtts tests
       - run: uv run pytest -q
       - run: uv build
+
+  arm64-image:
+    name: Check ARM64 runtime image
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the production image and run its offline audio check
+        run: docker build --platform linux/arm64 --progress=plain .

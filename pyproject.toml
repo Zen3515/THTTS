@@ -12,6 +12,8 @@ dependencies = [
     "pythainlp>=5.1.2",
     "python-crfsuite>=0.9.11",
     "pyyaml>=6.0",
+    # syllapy 0.7.2 imports pkg_resources at runtime, even on ARM64 without Triton.
+    "setuptools>=80,<81",
     "ssg>=0.0.8",
     "syllapy>=0.7.2",
     "tltk>=1.9.1",

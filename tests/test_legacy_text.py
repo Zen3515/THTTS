@@ -20,17 +20,15 @@ from util.custom_infer import custom_chunk_text, words_to_frame
         ("11", "สิบเอ็ด"),
         ("20", "ยี่สิบ"),
         ("21", "ยี่สิบเอ็ด"),
-        ("101", "หนึ่งร้อยหนึ่ง"),
+        ("101", "หนึ่งร้อยเอ็ด"),
         ("1000000", "หนึ่งล้าน"),
         ("1,234", "หนึ่งพันสองร้อยสามสิบสี่"),
         ("12.34", "สิบสองจุด สาม สี่"),
         ("12345678", "หนึ่ง สอง สาม สี่ ห้า หก เจ็ด แปด"),
-        ("abc123", "a b c หนึ่ง สอง สาม"),
-        # These deliberately record legacy behavior, including imperfect
-        # linguistic handling, so it cannot change unnoticed during the move.
-        ("-42", "- สี่ สอง"),
-        ("12..3", "หนึ่ง สอง . . สาม"),
-        ("๐๑๒", "สิบสอง"),
+        ("abc123", "abc หนึ่งร้อยยี่สิบสาม"),
+        ("-42", "ลบ สี่สิบสอง"),
+        ("12..3", "สิบสอง .. สาม"),
+        ("๐๑๒", "ศูนย์ หนึ่ง สอง"),
         ("ราคา 12 บาท", "ราคา สิบสอง บาท"),
     ],
 )
@@ -70,7 +68,10 @@ def test_legacy_preprocess_composes_number_repeat_and_normalization() -> None:
 
 def test_legacy_custom_f5_helpers() -> None:
     assert custom_chunk_text("hello world", max_chars=5) == ["hello", "world"]
-    assert custom_chunk_text("ไทยทดสอบ", max_chars=5) == ["ไทยทดสอบ"]
+    # Unspaced Thai now respects the byte budget, keeping character clusters intact.
+    chunks = custom_chunk_text("ไทยทดสอบ", max_chars=9)
+    assert len(chunks) > 1 and "".join(chunks) == "ไทยทดสอบ"
+    assert all(len(chunk.encode()) <= 9 for chunk in chunks)
     assert words_to_frame("สวัสดี hello,", 10) == 50
 
 

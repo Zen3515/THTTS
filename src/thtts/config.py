@@ -11,12 +11,13 @@ DEFAULT_PORT = 10200
 DEFAULT_BACKEND = "vits"
 DEFAULT_DEVICE = "auto"
 DEFAULT_MAX_CONCURRENT_SYNTHESES = 1
-DEFAULT_MAX_QUEUED_SYNTHESES = 0
+DEFAULT_MAX_QUEUED_SYNTHESES = 2
 DEFAULT_MAX_QUEUE_SECONDS = 30.0
 DEFAULT_VITS_MODEL = "VIZINTZOR/MMS-TTS-THAI-FEMALEV2"
 DEFAULT_F5_SPEED = 1.0
 DEFAULT_F5_NFE_STEPS = 24
-DEFAULT_STREAM_IDLE_FLUSH_MS = 220
+DEFAULT_STREAM_IDLE_FLUSH_MS = 600
+DEFAULT_STREAM_IDLE_TIMEOUT_SECONDS = 30.0
 DEFAULT_STREAM_MIN_SEGMENT_CHARS = 15
 DEFAULT_STREAM_TARGET_CHARS = 48
 DEFAULT_STREAM_MAX_SEGMENT_CHARS = 180
@@ -48,10 +49,13 @@ class StreamSettings:
     target_chars: int = DEFAULT_STREAM_TARGET_CHARS
     max_segment_chars: int = DEFAULT_STREAM_MAX_SEGMENT_CHARS
     output_chunk_milliseconds: int = DEFAULT_OUTPUT_CHUNK_MILLISECONDS
+    idle_timeout_seconds: float = DEFAULT_STREAM_IDLE_TIMEOUT_SECONDS
 
     def __post_init__(self) -> None:
         if self.idle_flush_ms < 1:
             raise ValueError("stream idle flush must be at least one millisecond")
+        if not isfinite(self.idle_timeout_seconds) or self.idle_timeout_seconds <= 0:
+            raise ValueError("stream idle timeout must be positive")
         if self.min_segment_chars < 1:
             raise ValueError("stream min segment chars must be at least one")
         if self.target_chars < self.min_segment_chars:

@@ -1,13 +1,13 @@
 # THTTS
 
-THTTS is a local Thai text-to-speech Wyoming service for Home Assistant. One
+THTTS is a local Thai and English text-to-speech Wyoming service for Home Assistant. One
 process loads one selected backend and serves it on TCP port `10200` by default.
 
 | Backend ID | Model/profile | Notes |
 | --- | --- | --- |
 | `vits` | VIZINTZOR Thai VITS | Choose female/male with `THTTS_VITS_MODEL`. |
 | `f5-v1` | VIZINTZOR F5-TTS Thai v1 | Recommended current F5 profile. |
-| `f5-v2` | VIZINTZOR F5-TTS Thai v2 | Uses the Thai IPA inference path. |
+| `f5-v2` | VIZINTZOR F5-TTS Thai v2 | Uses Thai and English phonemes. |
 
 Run separate THTTS instances on separate ports when Home Assistant needs more
 than one backend. This is intentionally not a per-request model router.
@@ -18,6 +18,63 @@ Model weights are provided by [VIZINTZOR](https://huggingface.co/VIZINTZOR):
 [F5 v1](https://huggingface.co/VIZINTZOR/F5-TTS-THAI), and
 [F5 v2](https://huggingface.co/VIZINTZOR/F5-TTS-TH-V2). Review each model's
 license before use or redistribution.
+
+## Thai and English speech
+
+Use `THTTS_BACKEND=f5-v1` for full English replies. Built-in voices advertise
+`th`, `th-TH`, `en`, and `en-US`. A custom voice list controls its own advertised
+languages. You can combine languages in one request, for example
+`เปิดไฟในห้องนั่งเล่นผ่าน Home Assistant ตอนนี้เลยครับ`.
+
+- F5 v1 reads English text directly. English and mixed passages use syllable
+  counts to estimate speech duration against a Thai reference.
+- F5 v2 converts each Thai or English span to phonemes in order. English
+  pronunciation can vary with the reference voice.
+- The Thai VITS models approximate English sounds in Thai script. This works
+  best for occasional names. Full sentences can be difficult to understand.
+  VITS tokenizers that support Latin letters retain their original input.
+
+Common uppercase states such as `ON`, `OFF` and `OPEN` are spoken as words.
+Initialisms such as `TV` and `USB` keep their capital letters.
+
+Both container images include eSpeak. For local F5 v2 and Thai VITS, install
+the eSpeak or eSpeak NG shared library for English pronunciation. Without
+it, the service falls back to Thai letter names.
+
+### Numbers and measurements
+
+Both F5 profiles and the built-in Thai VITS voices read numbers and common
+sensor units in Thai, including in mixed-language messages. Examples follow.
+
+| Input | Spoken form |
+| --- | --- |
+| `1,234.05` | หนึ่งพันสองร้อยสามสิบสี่จุด ศูนย์ ห้า |
+| `12/34` | สิบสอง ทับ สามสิบสี่ |
+| `-2.5 °C` | ลบ สองจุด ห้า องศาเซลเซียส |
+| `20–31℃` | ยี่สิบ ถึง สามสิบเอ็ด องศาเซลเซียส |
+| `≥65%` | มากกว่าหรือเท่ากับ หกสิบห้า เปอร์เซ็นต์ |
+| `07:05 น.` | เจ็ด นาฬิกา ห้า นาที |
+| `฿1,000` | หนึ่งพัน บาท |
+| `16 µg/m³` | สิบหก ไมโครกรัมต่อลูกบาศก์เมตร |
+| `12 km/h` | สิบสอง กิโลเมตรต่อชั่วโมง |
+| `60 กม./ชม.` | หกสิบ กิโลเมตรต่อชั่วโมง |
+| `08:00–09:30 น.` | แปด นาฬิกา ถึง เก้า นาฬิกา สามสิบ นาที |
+| `฿100-฿200` | หนึ่งร้อย บาท ถึง สองร้อย บาท |
+| `7-3=4` | เจ็ด ลบ สาม เท่ากับ สี่ |
+| `2.5 kWh` | สองจุด ห้า กิโลวัตต์ชั่วโมง |
+
+- A comma groups three digits. A dot introduces decimal digits, including
+  trailing zeros. The service accepts Thai and full-width digits too.
+- Leading zeros and ungrouped integers longer than seven digits are read
+  digit by digit for phone numbers and codes. Use commas for large quantities.
+- A slash reads as ทับ, including in dates. Recognized rates use ต่อ.
+  ISO dates such as `2026-12-31` use the Thai month name.
+- A bare `°` means องศา. Use `°C` or `℃` for Celsius and `°F` or `℉` for
+  Fahrenheit. Unit capitalization matters, especially `mW` and `MW`.
+- A hyphen between numbers indicates a range. In numeric equations with
+  `=` it indicates subtraction. Use `−` for subtraction outside equations.
+- Valid `HH:MM` values are times. A dotted time needs the Thai suffix,
+  as in `14.30 น.` or `08.00–09.30 น.`.
 
 ## Run
 
@@ -35,13 +92,36 @@ thtts-healthcheck --host 127.0.0.1 --port 10200
 
 The service supports both one-shot `synthesize` and
 `synthesize-start`/`synthesize-chunk`/`synthesize-stop`. Text-input streaming
-buffers completed segments; it is not token-by-token neural audio streaming.
+sends audio as each segment finishes.
 A streamed request has no artificial leading silence and produces one
 `audio-start`/`audio-stop` pair when it generated audio.
 
-Home Assistant's compatibility `synthesize` mirror within a streamed request
-is accepted and ignored: chunks remain the source of synthesis, so the full
-message is never spoken twice.
+The service buffers up to four pending segments per stream. If text arrives
+faster than the model can speak, it waits for space and keeps the segments in
+order. This limit is separate from the backend queue for competing requests.
+At the target length the splitter prefers spaces and Thai word boundaries.
+It keeps numbers and units together across incoming chunks, up to the
+configured maximum segment length. An idle flush releases complete phrases
+at whitespace and holds unfinished readings for more text or the final stop.
+After a space at the end of Thai text, the splitter waits for the next
+character in case it is the repetition mark `ๆ`.
+
+A stream reserves one request slot when its first segment is ready. The
+queue deadline applies to the first wait for the model. Subsequent segments
+share the model with other admitted requests and wait for their turn.
+New requests over the limit receive `tts-busy`. If the worker waits for
+another segment for 30 seconds, it releases its slot. A resumed stream
+keeps its audio state and applies for a new slot under the same limits.
+
+One-shot requests end with `audio-stop` even on empty results or errors.
+After an invalid chunk or synthesis failure, the handler ignores further
+text until `synthesize-stop`, then closes any open audio and returns
+`synthesize-stopped`. Long F5 messages are checked against the sampler's
+frame limit. VITS batches expanded text in groups of up to 200 characters
+and checks the 512-token limit before every model call.
+
+Only streamed chunks supply text during a streamed request. The service
+ignores Home Assistant's full-message `synthesize` mirror to prevent replay.
 
 ## Configuration
 
@@ -59,8 +139,8 @@ backend values are accepted only for this compatibility release.
 | `THTTS_LOG_LEVEL` | `INFO` | Unchanged. |
 | `THTTS_DEVICE` | `auto` | Unchanged; now applies to VITS and F5. |
 | `THTTS_MAX_CONCURRENT_SYNTHESES` | `1` | `THTTS_MAX_CONCURRENT`; F5 currently rejects values other than `1` until a dedicated concurrency stress test approves them. |
-| `THTTS_MAX_QUEUED_SYNTHESES` | `0` | New; `0` fails fast when busy. |
-| `THTTS_MAX_QUEUE_SECONDS` | `30` | New maximum wait for admitted work. |
+| `THTTS_MAX_QUEUED_SYNTHESES` | `2` | Additional request slots. Use `0` to reject new requests when all active slots are reserved. |
+| `THTTS_MAX_QUEUE_SECONDS` | `30` | Maximum initial wait for the model on each admission. |
 | `THTTS_VITS_MODEL` | `VIZINTZOR/MMS-TTS-THAI-FEMALEV2` | `THTTS_MODEL` (VITS only) |
 | `THTTS_F5_CHECKPOINT_FILE` | selected profile | `THTTS_CKPT_FILE` |
 | `THTTS_F5_VOCAB_FILE` | selected profile | `THTTS_VOCAB_FILE` |
@@ -69,7 +149,8 @@ backend values are accepted only for this compatibility release.
 | `THTTS_F5_SPEED` | `1.0` | `THTTS_SPEED`, `THTTS_SPEAK_SPEED` |
 | `THTTS_F5_NFE_STEPS` | `24` | `THTTS_NFE_STEPS`; set `32` to retain the previous sampling/quality setting. |
 | `THTTS_VOICES_FILE` | unset | `THTTS_VOICES_YAML` |
-| `THTTS_STREAM_IDLE_FLUSH_MS` | `220` | `THTTS_MAX_WAIT_MS` |
+| `THTTS_STREAM_IDLE_FLUSH_MS` | `600` | `THTTS_MAX_WAIT_MS` |
+| `THTTS_STREAM_IDLE_TIMEOUT_SECONDS` | `30` | Release a reservation after this long waiting for a segment. Disconnect if a socket write stalls for this long. |
 | `THTTS_STREAM_MIN_SEGMENT_CHARS` | `15` | `THTTS_MIN_SENT_CHARS` |
 | `THTTS_STREAM_TARGET_CHARS` | `48` | New; formerly hard-coded. |
 | `THTTS_STREAM_MAX_SEGMENT_CHARS` | `180` | New; formerly hard-coded. |

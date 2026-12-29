@@ -84,19 +84,14 @@ class F5Backend:
             if self._model is None:
                 await asyncio.to_thread(self._load_sync)
 
+    def reserve_stream(self) -> contextlib.AbstractAsyncContextManager[None]:
+        return self._controller.reserve_stream()
+
     async def synthesize(self, text: str, *, voice_name: str | None) -> SynthesisResult:
         await self.load()
         context = self._voice_context(voice_name)
-        prepared_text = preprocess_f5_text(text)
-        if not prepared_text:
-            return SynthesisResult(
-                waveform=np.zeros(0, dtype=np.float32),
-                sample_rate=self._sample_rate,
-                queue_seconds=0.0,
-                inference_seconds=0.0,
-            )
         (waveform, sample_rate), queue_seconds, inference_seconds = await self._controller.run(
-            lambda: self._synthesize_sync(prepared_text, context)
+            lambda: self._prepare_and_synthesize(text, context)
         )
         return SynthesisResult(
             waveform=waveform,
@@ -105,15 +100,23 @@ class F5Backend:
             inference_seconds=inference_seconds,
         )
 
+    def _prepare_and_synthesize(self, text: str, context: _VoiceContext) -> tuple[np.ndarray, int]:
+        # Tokenizing long messages should not block the Wyoming reader.
+        try:
+            prepared = preprocess_f5_text(text)
+        except Exception:
+            raise BackendError("F5 text preparation failed") from None
+        if not any(c.isalnum() for c in prepared):
+            return np.zeros(0, dtype=np.float32), self._sample_rate
+        return self._synthesize_sync(prepared, context)
+
     def _load_sync(self) -> None:
         try:
             import torch
             from cached_path import cached_path
             from f5_tts.infer.utils_infer import (
                 cfg_strength,
-                cross_fade_duration,
                 fix_duration,
-                infer_process,
                 load_model,
                 load_vocoder,
                 mel_spec_type,
@@ -172,13 +175,12 @@ class F5Backend:
         self._model = model
         self._vocoder = vocoder
         self._contexts = contexts
-        self._inference = (
-            custom_infer_process if self._profile.uses_ipa_inference else infer_process
-        )
+        # Both profiles need bounded batches. Only v2 takes IPA input.
+        self._inference = custom_infer_process
         self._inference_defaults = {
             "mel_spec_type": mel_spec_type,
             "target_rms": target_rms,
-            "cross_fade_duration": cross_fade_duration,
+            "cross_fade_duration": 0.0,  # Avoid overlapping spoken words at batch joins.
             "nfe_step": self._settings.f5.nfe_steps or nfe_step,
             "cfg_strength": cfg_strength,
             "sway_sampling_coef": sway_sampling_coef,
@@ -225,6 +227,7 @@ class F5Backend:
             default = _VoiceContext(
                 metadata=VoiceMetadata(
                     name="default",
+                    languages=("th", "th-TH", "en", "en-US"),
                     description=f"Default {self._profile.backend_id} Thai voice",
                     attribution_name=self._profile.attribution_name,
                     attribution_url=self._profile.attribution_url,
@@ -238,6 +241,7 @@ class F5Backend:
                 "thai-default": _VoiceContext(
                     metadata=VoiceMetadata(
                         name="thai-default",
+                        languages=default.metadata.languages,
                         description="Alias of default",
                         attribution_name=self._profile.attribution_name,
                         attribution_url=self._profile.attribution_url,

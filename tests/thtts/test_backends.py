@@ -250,3 +250,91 @@ async def test_vits_synthesis_uses_backend_sample_rate_without_loading_vendor_mo
     result = await backend.synthesize("test", voice_name="default")
     assert result.sample_rate == 16_000
     assert result.waveform.tolist() == [0.0, 0.5]
+
+
+@pytest.mark.asyncio
+async def test_stream_keeps_admission_between_segments_but_shares_model() -> None:
+    controller = AdmissionController(maximum_active=1, maximum_queued=1, maximum_wait_seconds=2)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def other() -> None:
+        async with controller.reserve_stream():
+            assert (await controller.run(lambda: 2))[0] == 2
+            entered.set()
+            await release.wait()
+
+    async with controller.reserve_stream():
+        assert (await controller.run(lambda: 1))[0] == 1
+        task = asyncio.create_task(other())
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=1)
+            with pytest.raises(BackendBusyError):
+                await asyncio.create_task(controller.run(lambda: "excess"))
+            assert (await controller.run(lambda: 3))[0] == 3
+        finally:
+            release.set()
+            await task
+    assert controller._pending == 0
+
+
+@pytest.mark.asyncio
+async def test_cancelled_stream_keeps_capacity_until_inference_exits(monkeypatch) -> None:
+    controller = AdmissionController(maximum_active=1, maximum_queued=0, maximum_wait_seconds=1)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def blocked(operation):
+        started.set()
+        await release.wait()
+        return operation()
+
+    async def stream():
+        async with controller.reserve_stream():
+            await controller.run(lambda: None)
+
+    monkeypatch.setattr(asyncio, "to_thread", blocked)
+    worker = asyncio.create_task(stream())
+    await asyncio.wait_for(started.wait(), timeout=1)
+    worker.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await worker
+    with pytest.raises(BackendBusyError):
+        await controller.run(lambda: "busy")
+    release.set()
+    for _ in range(10):
+        await asyncio.sleep(0)
+        if not controller._pending:
+            break
+    assert controller._pending == 0
+    assert (await controller.run(lambda: "ready"))[0] == "ready"
+
+
+@pytest.mark.asyncio
+async def test_only_initial_model_wait_times_out(monkeypatch) -> None:
+    from thtts.backends.base import BackendQueueTimeoutError
+
+    controller = AdmissionController(maximum_active=1, maximum_queued=2, maximum_wait_seconds=0.04)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def blocked(operation):
+        if operation() == "competitor":
+            started.set()
+            await release.wait()
+
+    monkeypatch.setattr(asyncio, "to_thread", blocked)
+
+    async def first_segment():
+        async with controller.reserve_stream():
+            await controller.run(lambda: "first")
+
+    async with controller.reserve_stream():
+        await controller.run(lambda: "first")
+        other = asyncio.create_task(controller.run(lambda: "competitor"))
+        await asyncio.wait_for(started.wait(), 1)
+        with pytest.raises(BackendQueueTimeoutError):
+            await asyncio.create_task(first_segment())
+        asyncio.get_running_loop().call_later(0.08, release.set)
+        _, waited, _ = await controller.run(lambda: "continuation")
+        assert waited >= 0.04
+        await other
+    assert controller._pending == 0

@@ -21,6 +21,7 @@ from .config import (
     DEFAULT_PORT,
     DEFAULT_SHUTDOWN_GRACE_SECONDS,
     DEFAULT_STREAM_IDLE_FLUSH_MS,
+    DEFAULT_STREAM_IDLE_TIMEOUT_SECONDS,
     DEFAULT_STREAM_MAX_SEGMENT_CHARS,
     DEFAULT_STREAM_MIN_SEGMENT_CHARS,
     DEFAULT_STREAM_TARGET_CHARS,
@@ -99,6 +100,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--f5-nfe-steps", type=_positive_int, default=argparse.SUPPRESS)
     parser.add_argument("--voices-file", type=Path, default=argparse.SUPPRESS)
     parser.add_argument("--stream-idle-flush-ms", type=_positive_int, default=argparse.SUPPRESS)
+    parser.add_argument(
+        "--stream-idle-timeout-seconds", type=_positive_float, default=argparse.SUPPRESS
+    )
     parser.add_argument("--stream-min-segment-chars", type=_positive_int, default=argparse.SUPPRESS)
     parser.add_argument("--stream-target-chars", type=_positive_int, default=argparse.SUPPRESS)
     parser.add_argument("--stream-max-segment-chars", type=_positive_int, default=argparse.SUPPRESS)
@@ -265,6 +269,16 @@ def parse_settings(
                 ),
             ),
             stream=StreamSettings(
+                idle_timeout_seconds=_resolve(
+                    parser,
+                    args,
+                    env,
+                    "stream_idle_timeout_seconds",
+                    "THTTS_STREAM_IDLE_TIMEOUT_SECONDS",
+                    DEFAULT_STREAM_IDLE_TIMEOUT_SECONDS,
+                    deprecations,
+                    parser_type=_positive_float,
+                ),
                 idle_flush_ms=_resolve(
                     parser,
                     args,

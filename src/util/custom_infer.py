@@ -11,6 +11,7 @@ import numpy as np
 import syllapy
 import torchaudio
 
+from thtts.text import split_inference_text
 from ssg import syllable_tokenize
 from f5_tts.model.utils import convert_char_to_pinyin
 from f5_tts.infer.utils_infer import target_sample_rate, hop_length, mel_spec_type, target_rms, cross_fade_duration, nfe_step, cfg_strength, sway_sampling_coef, speed, fix_duration, device
@@ -59,62 +60,25 @@ def prepare_reference(
     )
 
 
-def custom_chunk_text(text: str, max_chars=200):
-    """
-    Splits the input text into chunks by breaking at spaces, creating visually balanced chunks.
-
-    Args:
-        text (str): The text to be split.
-        max_chars (int): Approximate maximum number of bytes per chunk in UTF-8 encoding.
-
-    Returns:
-        List[str]: A list of text chunks.
-    """
-    chunks: list[str] = []
-    current_chunk = ""
-    # Replace spaces with <unk> if desired, then split on <unk> or spaces
-    text = text.replace(" ", "<unk>")
-    segments = re.split(r"(<unk>|\s+)", text)
-
-    for segment in segments:
-        if not segment or segment in ("<unk>", " "):
-            continue
-        # Check the byte length for UTF-8 encoding
-        if len((current_chunk + segment).encode("utf-8")) <= max_chars:
-            current_chunk += segment
-            current_chunk += " "  # Add space after each segment for readability
-        else:
-            if current_chunk:
-                chunks.append(current_chunk.strip())
-            current_chunk = segment + " "
-
-    if current_chunk:
-        chunks.append(current_chunk.strip())
-
-    # Replace <unk> back with spaces in the final output
-    chunks = [chunk.replace("<unk>", " ") for chunk in chunks]
-
-    return chunks
+def custom_chunk_text(text: str, max_chars=200) -> list[str]:
+    """Keep each batch within a UTF-8 budget even for Thai without spaces."""
+    return split_inference_text(text, max_chars, utf8=True)
 
 
-# estimated duration with syllable
 FRAMES_PER_SEC = target_sample_rate / hop_length
+# The F5 sampler silently clamps longer requests, including reference frames.
+_MAX_FRAMES = 4096
+_ENGLISH_WORD = re.compile(r"[a-zA-Z]+(?:'[a-zA-Z]+)*")
 
 
 def words_to_frame(text: str, frame_per_words: int):
-    thai_pattern = r'[\u0E00-\u0E7F\s]+'
-    english_pattern = r'[a-zA-Z\s]+'
-
-    thai_segs = re.findall(thai_pattern, text)
-    eng_segs = re.findall(english_pattern, text)
-
-    syl_th = sum(len(syllable_tokenize(seg.strip())) for seg in thai_segs if seg.strip())
-    syl_en = sum(syllapy._syllables(seg.strip()) for seg in eng_segs if seg.strip())
-    syl_unk = text.count(',')  # Count spaces as 1 syllable each
-
-    duration = (syl_th + syl_en + syl_unk) * frame_per_words
-    # print(f"Thai: {syl_th}, Eng: {syl_en}, Spaces: {syl_unk}, Total: {duration} frames")
-    return duration
+    thai = re.findall(r"[ก-๙]+", text)
+    syl_th = sum(len(syllable_tokenize(word)) for word in thai)
+    syl_en = sum(
+        len(word) if word.isupper() and len(word) <= 4 else max(1, syllapy.count(word))
+        for word in _ENGLISH_WORD.findall(text)
+    )
+    return (syl_th + syl_en + text.count(",")) * frame_per_words
 
 
 def custom_infer_process(
@@ -142,8 +106,10 @@ def custom_infer_process(
     reference_audio = None
     if prepared_reference is None:
         reference_audio = torchaudio.load(ref_audio)
-    # max_chars = int(len(ref_text.encode("utf-8")) / (audio.shape[-1] / sr) * (22 - audio.shape[-1] / sr) * speed)
-    gen_text_batches = custom_chunk_text(gen_text, max_chars=set_max_chars)
+    gen_text_batches = [
+        batch for batch in custom_chunk_text(gen_text, max_chars=set_max_chars)
+        if any(c.isalnum() for c in batch)
+    ]
     if show_info is not None:
         show_info(f"Generating audio in {len(gen_text_batches)} batches...")
     else:
@@ -218,8 +184,9 @@ def custom_infer_batch_process(
         ref_text = ref_text + " "
 
     def process_batch(gen_text):
+        has_english = bool(_ENGLISH_WORD.search(gen_text))
         local_speed = speed
-        if len(gen_text.encode("utf-8")) < 15:
+        if not has_english and len(gen_text.encode()) < (15 if use_ipa else 10):
             local_speed = 0.3
 
         # Prepare the text
@@ -230,7 +197,9 @@ def custom_infer_batch_process(
                 else any_ipa(ref_text)
             )
             gen_text_ipa = any_ipa(gen_text)
-            final_text_list = [ref_text_ipa + " " + gen_text_ipa]  # pyright: ignore[reportOperatorIssue]
+            if not gen_text_ipa:
+                return
+            final_text_list = [ref_text_ipa + " " + gen_text_ipa]
         else:
             text_list = [ref_text + gen_text]
             final_text_list = convert_char_to_pinyin(text_list)
@@ -239,10 +208,26 @@ def custom_infer_batch_process(
         if fix_duration is not None:
             duration = int(fix_duration * target_sample_rate / hop_length)
         else:
-            # Calculate duration
-            FRAMES_PER_WORDS = FRAMES_PER_SEC / 4
-            speech_rate = int(FRAMES_PER_WORDS / local_speed)
-            duration = ref_audio_len + words_to_frame(text=gen_text, frame_per_words=speech_rate)
+            if use_ipa or has_english:
+                # English UTF-8 bytes severely underestimate spoken duration
+                # when the reference is Thai. Count spoken syllables instead.
+                frames = words_to_frame(gen_text, max(1, int(FRAMES_PER_SEC / 4 / local_speed)))
+                if has_english:
+                    frames = max(frames, int(FRAMES_PER_SEC * 0.55))
+            else:
+                # Keep the upstream F5 v1 Thai duration calculation.
+                frames = int(
+                    ref_audio_len / len(ref_text.encode()) * len(gen_text.encode()) / local_speed
+                )
+            duration = ref_audio_len + frames
+
+        if duration > _MAX_FRAMES:
+            parts = custom_chunk_text(gen_text, max(1, len(gen_text.encode()) // 2))
+            if fix_duration is not None or len(parts) < 2:
+                raise ValueError("F5 speed or reference exceeds the available audio duration")
+            for part in parts:
+                yield from process_batch(part)
+            return
 
         # inference
         with torch.inference_mode():
@@ -253,7 +238,10 @@ def custom_infer_batch_process(
                 steps=nfe_step,
                 cfg_strength=cfg_strength,
                 sway_sampling_coef=sway_sampling_coef,
-                lens=torch.tensor([ref_audio_len], device=device, dtype=torch.long)
+                lens=(
+                    torch.tensor([ref_audio_len], device=device, dtype=torch.long)
+                    if use_ipa else None
+                ),
             )
             del _
 
@@ -289,10 +277,9 @@ def custom_infer_batch_process(
         # behavior explicit for the shared model instance.
         batches = progress.tqdm(gen_text_batches) if progress is not None else gen_text_batches
         for gen_text in batches:
-            result = process_batch(gen_text)
-            generated_wave, generated_mel_spec = next(result)
-            generated_waves.append(generated_wave)
-            spectrograms.append(generated_mel_spec)
+            for generated_wave, generated_mel_spec in process_batch(gen_text):
+                generated_waves.append(generated_wave)
+                spectrograms.append(generated_mel_spec)
 
         if generated_waves:
             if cross_fade_duration <= 0:

@@ -17,6 +17,8 @@ def test_defaults_are_safe_and_canonical() -> None:
     assert settings.host == "0.0.0.0"
     assert settings.port == 10200
     assert settings.max_concurrent_syntheses == 1
+    assert settings.max_queued_syntheses == 2
+    assert settings.stream.idle_flush_ms == 600
     assert settings.f5.nfe_steps == 24
     assert settings.deprecations == ()
 
@@ -193,3 +195,17 @@ def test_help_does_not_need_pythainlp_or_a_writable_model_cache(tmp_path) -> Non
     )
     assert result.returncode == 0
     assert "--backend" in result.stdout
+
+
+def test_stream_idle_timeout_is_positive_and_configurable():
+    env = {"THTTS_STREAM_IDLE_TIMEOUT_SECONDS": "4.5"}
+    assert parse_settings([], environ=env).stream.idle_timeout_seconds == 4.5
+    assert (
+        parse_settings(
+            ["--stream-idle-timeout-seconds", "9"], environ=env
+        ).stream.idle_timeout_seconds
+        == 9
+    )
+    for bad in ("0", "-2", "nan", "inf"):
+        with pytest.raises(SystemExit):
+            parse_settings(["--stream-idle-timeout-seconds", bad], environ={})

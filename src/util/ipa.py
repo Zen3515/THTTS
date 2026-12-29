@@ -5,29 +5,18 @@ import html
 
 from tltk import g2p as tltkg2p
 from pythainlp import word_tokenize
-from langdetect import detect
-from phonemizer import phonemize
+from thtts.english import english_ipa, spell_letters
 from pythainlp.util import expand_maiyamok
 
 from .raw_dict import NUMBER2PHONE_DICT, THAI2PHONE_DICT, PHONE2IPA, PHONE2HAAS, PHONE2RTGS, PHONE2RTGS_CODA, HAAS2PHONE
 
 
 def eng_ipa(text):
-    ipa = phonemize(
-        text,
-        language='en-us',
-        backend='espeak',
-        strip=True,
-        punctuation_marks=';:,.!?¡¿—…"«»“”()',
-        preserve_punctuation=True,
-        with_stress=True
-    )
-    return ipa
+    return english_ipa(text) or th_to_g2p(spell_letters(text))
 
 
-def ENG2IPA(text):
-    ipa_result = eng_ipa(text)
-    return ipa_result
+# Keep the original helper name available to callers of the vendored utility.
+ENG2IPA = eng_ipa
 
 
 def clean_text(text):
@@ -41,16 +30,19 @@ def th_to_g2p(text):
     return result
 
 
-def any_ipa(text):
-    lang = detect(text)
-    if lang == "th":
-        ipa_text = th_to_g2p(text)
-    elif lang == "en":
-        ipa_text = ENG2IPA(text)
-    else:
-        ipa_text = ENG2IPA(text)
+# Keep adjacent words in the same language together for pronunciation context.
+_SPEECH_RUN = re.compile(r"[ก-๙]+(?:\s+[ก-๙]+)*|[A-Za-z]+(?:[ '\-]+[A-Za-z]+)*")
 
-    return ipa_text
+
+def any_ipa(text: str) -> str:
+    """Pronounce each Thai/English run in source order, even without spaces."""
+    parts = []
+    for match in _SPEECH_RUN.finditer(text):
+        run = match[0]
+        phones = eng_ipa(run) if run[0].isascii() else th_to_g2p(run)
+        if phones:
+            parts.append(phones.strip())
+    return " ".join(parts)
 
 
 ##################################################
@@ -188,8 +180,10 @@ def g2p(sentence, transcription='haas', return_tokens=False, decoded=True):
     if type(sentence) == str:  # input is string
         sentence = clean(sentence)  # preprocessing
         tokens = word_tokenize(sentence, keep_whitespace=False)
-    elif type(sentence) == list and type(sentence[0]) == str:  # input is tokens already
+    elif isinstance(sentence, list):  # expand_maiyamok may return an empty list
         tokens = sentence
+    else:
+        raise TypeError("Expected Thai text or tokens")
 
     token_phone_list: list[list[str]] = []  # list of [token, phone] e.g. [['ไป','paj1'],['โรงเรียน','rON1 rJn1']]
 
@@ -198,13 +192,14 @@ def g2p(sentence, transcription='haas', return_tokens=False, decoded=True):
 
         # exceptions
 
-        if token == 'น.' and i > 0 and\
+        if token == 'น.' and token_phone_list and\
                 (token_phone_list[-1][1].endswith('nA-1 li-4 kA-1') or token_phone_list[-1][1].endswith('nA-1 TI-1')):
             token_phone_list[-1][0] += ' น.'  # add to previous token to avoid duplicate
             continue
-        elif token == 'ๆ' and i > 0:  # if single ๆ, repeat final one
-            token_phone_list[-1][0] += ' ๆ'
-            token_phone_list[-1][1] += ' ' + token_phone_list[-1][1]
+        elif token == 'ๆ':
+            if token_phone_list:
+                token_phone_list[-1][0] += ' ๆ'
+                token_phone_list[-1][1] += ' ' + token_phone_list[-1][1]
             continue
 
         # Thai word in dictionary

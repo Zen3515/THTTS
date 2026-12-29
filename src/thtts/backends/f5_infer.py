@@ -1,4 +1,4 @@
-"""Compatibility boundary for THTTS's local F5 v2 inference extension."""
+"""Compatibility boundary for THTTS's local F5 inference extension."""
 
 from __future__ import annotations
 

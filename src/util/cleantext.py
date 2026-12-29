@@ -2,21 +2,25 @@
 # src: https://github.com/VYNCX/F5-TTS-THAI/blob/99b8314f66a14fc2f0a6b53e5122829fbdf9c59c/src/f5_tts/cleantext/number_tha.py
 
 import re
+import unicodedata
 
 from pythainlp.tokenize import syllable_tokenize
+from pythainlp.util import num_to_thaiword
 
 
 def remove_symbol(text: str):
     symbols = r"{}[]()-_?/\\|!*%$&@#^<>+-\";:~\`=“”"
     for symbol in symbols:
-        text = text.replace(symbol, '')
-    text = text.replace(" ๆ", "ๆ")
+        text = text.replace(symbol, "")
+    text = re.sub(r"\s+ๆ", "ๆ", text)
+    text = text.lstrip(" ๆ")
     return text
 
 
 def process_thai_repeat(text: str):
-
     cleaned_symbols = remove_symbol(text)
+    if "ๆ" not in cleaned_symbols:
+        return cleaned_symbols
 
     words = syllable_tokenize(cleaned_symbols)
 
@@ -34,129 +38,46 @@ def process_thai_repeat(text: str):
     return "".join(result)
 
 
-def number_to_thai_text(num, digit_by_digit=False):
-    # Thai numerals and place values
-    thai_digits = {
-        0: "ศูนย์", 1: "หนึ่ง", 2: "สอง", 3: "สาม", 4: "สี่",
-        5: "ห้า", 6: "หก", 7: "เจ็ด", 8: "แปด", 9: "เก้า"
-    }
-    thai_places = ["", "สิบ", "ร้อย", "พัน", "หมื่น", "แสน", "ล้าน"]
+# A comma groups exactly three digits. A trailing comma is punctuation.
+# Keep fractional digits as text so that 1.050 never becomes 1.05.
+NUMBER = r"(?:(?:\d{1,3}(?:,\d{3})+(?!\d)|\d+)(?:\.\d+)*|(?<!\.)\.\d+)"
+_NUMBER = re.compile(NUMBER)
+_DIGITS = tuple(num_to_thaiword(i) for i in range(10))
 
-    # Handle zero case
-    if num == 0:
-        return thai_digits[0]
 
-    # If digit_by_digit is True, read each digit separately
+def _spell_digits(digits: str) -> str:
+    return " ".join(_DIGITS[int(d)] for d in digits)
+
+
+def number_to_thai_text(num: int, digit_by_digit: bool = False) -> str:
     if digit_by_digit:
-        return " ".join(thai_digits[int(d)] for d in str(num))
-
-    # For very large numbers, we'll process in chunks of millions
-    if num >= 1000000:
-        millions = num // 1000000
-        remainder = num % 1000000
-        result = number_to_thai_text(millions) + "ล้าน"
-        if remainder > 0:
-            result += number_to_thai_text(remainder)
-        return result
-
-    # Convert number to string and reverse it for easier place value processing
-    num_str = str(num)
-    digits = [int(d) for d in num_str]
-    digits.reverse()  # Reverse to process from units to highest place
-
-    result = []
-    for i, digit in enumerate(digits):
-        if digit == 0:
-            continue  # Skip zeros
-
-        # Special case for tens place
-        if i == 1:
-            if digit == 1:
-                result.append(thai_places[i])  # "สิบ" for 10-19
-            elif digit == 2:
-                result.append("ยี่" + thai_places[i])  # "ยี่สิบ" for 20-29
-            else:
-                result.append(thai_digits[digit] + thai_places[i])
-        # Special case for units place
-        elif i == 0 and digit == 1:
-            if len(digits) > 1 and digits[1] in [1, 2]:
-                result.append("เอ็ด")  # "เอ็ด" for 11, 21
-            else:
-                result.append(thai_digits[digit])
-        else:
-            result.append(thai_digits[digit] + thai_places[i])
-
-    # Reverse back and join
-    result.reverse()
-    return "".join(result)
+        return ("ลบ " if num < 0 else "") + _spell_digits(str(abs(num)))
+    words = num_to_thaiword(num)
+    # PyThaiNLP handles สิบเอ็ด. Use เอ็ด also after higher places, e.g. 101.
+    if abs(num) > 1 and words.endswith("หนึ่ง"):
+        words = words.removesuffix("หนึ่ง") + "เอ็ด"
+    return words
 
 
-def replace_numbers_with_thai(text: str):
-    # Function to convert matched number to Thai text
-    def convert_match(match: re.Match[str]):
-        num_str = match.group(0).replace(',', '')
+def _read_number(value: str, compact_decimals: bool) -> str:
+    integer, *fractions = value.split(".")
+    digits = integer.replace(",", "") or "0"
+    # Keep phone numbers and identifiers readable, including their leading
+    # zeros. Explicit grouping or a decimal indicates a quantity.
+    identifier = len(digits) > 7 and "," not in integer and not fractions
+    if identifier or len(digits) > 36 or (len(digits) > 1 and digits.startswith("0")):
+        spoken = _spell_digits(digits)
+    else:
+        spoken = number_to_thai_text(int(digits))
+    for part in fractions:
+        decimal = "จุด " + _spell_digits(part)
+        spoken += decimal.replace(" ", "") if compact_decimals else decimal
+    return f" {spoken} "
 
-        # Skip if the string is empty or invalid after removing commas
-        if not num_str or num_str == '.':
-            return match.group(0)
 
-        # Handle decimal numbers
-        if '.' in num_str:
-            parts = num_str.split('.')
-            integer_part = parts[0]
-            decimal_part = parts[1] if len(parts) > 1 else ''
-
-            # If integer part is empty, treat as 0
-            integer_value = int(integer_part) if integer_part else 0
-
-            # If integer part is too long (>7 digits), read digit by digit
-            if len(integer_part) > 7:
-                result = number_to_thai_text(integer_value, digit_by_digit=True)
-            else:
-                result = number_to_thai_text(integer_value)
-
-            # Add decimal part if it exists
-            if decimal_part:
-                result += "จุด " + " ".join(number_to_thai_text(int(d)) for d in decimal_part)
-            return result
-
-        # Handle integer numbers
-        num = int(num_str)
-        if len(num_str) > 7:  # If number exceeds 7 digits
-            return number_to_thai_text(num, digit_by_digit=True)
-        return number_to_thai_text(num)
-
-    # Replace all numbers (with or without commas and decimals) in the text
-    def process_text(text: str):
-        # Split by spaces to process each word
-        words = text.split()
-        result = []
-
-        for word in words:
-            # Match only valid numeric strings (allowing commas and one decimal point)
-            if re.match(r'^[\d,]+(\.\d+)?$', word):  # Valid number with optional decimal
-                match_res = re.match(r'[\d,\.]+', word)
-                if match_res is not None:
-                    result.append(convert_match(match_res))
-            else:
-                # If word contains non-numeric characters, read numbers digit-by-digit
-                if any(c.isdigit() for c in word):
-                    processed = ""
-                    num_chunk = ""
-                    for char in word:
-                        if char.isdigit():
-                            num_chunk += char
-                        else:
-                            if num_chunk:
-                                processed += " ".join(number_to_thai_text(int(d)) for d in num_chunk) + " "
-                                num_chunk = ""
-                            processed += char + " "
-                    if num_chunk:  # Handle any remaining numbers
-                        processed += " ".join(number_to_thai_text(int(d)) for d in num_chunk)
-                    result.append(processed.strip())
-                else:
-                    result.append(word)
-
-        return " ".join(result)
-
-    return process_text(text)
+def replace_numbers_with_thai(text: str, *, compact_decimals: bool = False) -> str:
+    """Read numbers in place, preserving adjacent words and significant zeros."""
+    text = "".join(str(unicodedata.digit(c)) if c.isdigit() else c for c in text)
+    text = re.sub(r"(?<![A-Za-z])[-–—] *(?=\.?\d)", " ลบ ", text)
+    spoken = _NUMBER.sub(lambda m: _read_number(m[0], compact_decimals), text)
+    return " ".join(spoken.split())

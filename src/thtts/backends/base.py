@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from typing import Protocol, TypeVar
 
@@ -73,6 +73,8 @@ class TtsBackend(Protocol):
 
     async def load(self) -> None: ...
 
+    def reserve_stream(self) -> contextlib.AbstractAsyncContextManager[None]: ...
+
     async def synthesize(self, text: str, *, voice_name: str | None) -> SynthesisResult: ...
 
 
@@ -91,22 +93,46 @@ class AdmissionController:
         self._maximum_pending = maximum_active + maximum_queued
         self._maximum_wait_seconds = maximum_wait_seconds
         self._semaphore = asyncio.Semaphore(maximum_active)
-        self._admission_lock = asyncio.Lock()
         self._pending = 0
+        # False until the first successful segment. Only the initial wait
+        # for the model is subject to the admission deadline.
+        self._streams: dict[asyncio.Task, bool] = {}
+
+    @contextlib.asynccontextmanager
+    async def reserve_stream(self) -> AsyncIterator[None]:
+        """Reserve one admission across segments, releasing the GPU between them."""
+
+        owner = asyncio.current_task()
+        assert owner is not None
+        self._admit()
+        self._streams[owner] = False
+        try:
+            yield
+        finally:
+            if owner in self._streams:
+                del self._streams[owner]
+                self._pending -= 1
 
     async def run(self, operation: Callable[[], _T]) -> tuple[_T, float, float]:
-        await self._admit()
+        owner = asyncio.current_task()
+        assert owner is not None
+        release_pending = owner not in self._streams
+        if release_pending:
+            self._admit()
         acquired = False
-        release_pending = True
         queued_at = time.monotonic()
         try:
-            try:
-                await asyncio.wait_for(
-                    self._semaphore.acquire(), timeout=self._maximum_wait_seconds
-                )
-                acquired = True
-            except TimeoutError as err:
-                raise BackendQueueTimeoutError("Timed out waiting for TTS capacity") from err
+            if self._streams.get(owner):
+                # Share the model fairly without truncating an accepted stream.
+                await self._semaphore.acquire()
+            else:
+                try:
+                    await asyncio.wait_for(
+                        self._semaphore.acquire(), timeout=self._maximum_wait_seconds
+                    )
+                except asyncio.TimeoutError as err:
+                    raise BackendQueueTimeoutError("Timed out waiting for TTS capacity") from err
+            acquired = True
 
             inference_started = time.monotonic()
             operation_task = asyncio.create_task(asyncio.to_thread(operation))
@@ -117,14 +143,18 @@ class AdmissionController:
             except asyncio.CancelledError:
                 acquired = False
                 release_pending = False
+                # Transfer the admission to the operation, even for a stream.
+                self._streams.pop(owner, None)
                 operation_task.add_done_callback(self._release_cancelled_operation)
                 raise
+            if not release_pending:
+                self._streams[owner] = True
             return result, inference_started - queued_at, time.monotonic() - inference_started
         finally:
             if acquired:
                 self._semaphore.release()
             if release_pending:
-                await self._release()
+                self._pending -= 1
 
     def _release_cancelled_operation(self, operation_task: asyncio.Task[object]) -> None:
         """Release admission only after an abandoned worker-thread call ends."""
@@ -132,14 +162,10 @@ class AdmissionController:
         with contextlib.suppress(asyncio.CancelledError, Exception):
             operation_task.result()
         self._semaphore.release()
-        asyncio.create_task(self._release())
+        self._pending -= 1
 
-    async def _admit(self) -> None:
-        async with self._admission_lock:
-            if self._pending >= self._maximum_pending:
-                raise BackendBusyError("TTS inference queue is full")
-            self._pending += 1
-
-    async def _release(self) -> None:
-        async with self._admission_lock:
-            self._pending -= 1
+    def _admit(self) -> None:
+        # The counter and task mapping only change on the event loop, without awaits.
+        if self._pending >= self._maximum_pending:
+            raise BackendBusyError("TTS inference queue is full")
+        self._pending += 1

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import io
+import logging
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -23,6 +24,43 @@ from .base import (
 )
 from .f5_infer import custom_infer_process, prepare_reference
 from .profiles import F5_PROFILES, F5Profile
+
+_LOGGER = logging.getLogger(__name__)
+
+
+class _CudaStartupError(BackendError):
+    """A device-specific failure that permits an automatic CPU retry."""
+
+
+def _load_error(stage: str, device: str, backend: str, cause: Exception) -> BackendError:
+    """Identify a failed load without logging vendor messages, paths or transcripts."""
+    detail = str(cause).lower()
+    unsupported = "no kernel image" in detail or "invalid device function" in detail
+    cuda_failure = (
+        device == "cuda"
+        and isinstance(cause, RuntimeError)
+        and (
+            unsupported
+            or "cuda error" in detail
+            or "cuda out of memory" in detail
+            or "cuda driver" in detail
+            or "cuda initialization" in detail
+        )
+    )
+    if "out of memory" in detail or isinstance(cause, MemoryError):
+        reason = "insufficient memory"
+    elif unsupported:
+        reason = "GPU architecture unsupported by this PyTorch build"
+    elif cuda_failure:
+        reason = "CUDA initialization or execution failed"
+    elif "pytorchstreamreader" in detail or "unexpected eof" in detail:
+        reason = "incomplete or invalid model file"
+    elif "size mismatch" in detail:
+        reason = "checkpoint and model configuration mismatch"
+    else:
+        reason = type(cause).__name__
+    error = _CudaStartupError if cuda_failure else BackendError
+    return error(f"Unable to load {backend} on {device} during {stage} ({reason})")
 
 
 @dataclass(frozen=True)
@@ -111,6 +149,28 @@ class F5Backend:
         return self._synthesize_sync(prepared, context)
 
     def _load_sync(self) -> None:
+        import torch
+
+        device = self._requested_device
+        if device == "auto":
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+        elif device == "cuda" and not torch.cuda.is_available():
+            raise BackendError("CUDA was requested but torch.cuda.is_available() is false")
+        try:
+            self._load_for_device(device)
+        except _CudaStartupError as err:
+            if self._requested_device != "auto":
+                raise
+            _LOGGER.warning("%s. Retrying on CPU.", err)
+        else:
+            return
+
+        # Leave the exception scope first so partly transferred tensors can be freed.
+        with contextlib.suppress(RuntimeError):
+            torch.cuda.empty_cache()
+        self._load_for_device("cpu")
+
+    def _load_for_device(self, device: str) -> None:
         try:
             import torch
             from cached_path import cached_path
@@ -129,35 +189,43 @@ class F5Backend:
         except ImportError as err:  # pragma: no cover - packaging guard
             raise BackendError("F5 dependencies are unavailable; run uv sync") from err
 
-        if self._requested_device == "auto":
-            device = "cuda" if torch.cuda.is_available() else "cpu"
-        elif self._requested_device == "cuda" and not torch.cuda.is_available():
-            raise BackendError("CUDA was requested but torch.cuda.is_available() is false")
-        else:
-            device = self._requested_device
-
         checkpoint_source = self._settings.f5.checkpoint_file or self._profile.checkpoint_uri
         vocab_source = self._settings.f5.vocab_file or self._profile.vocab_uri
+        stage = "checkpoint lookup"
         try:
             # The vendor helper prints model/reference paths and transcripts.
             # Keep those private and publish only the safe THTTS lifecycle log.
             with contextlib.redirect_stdout(io.StringIO()):
                 checkpoint_file = str(cached_path(checkpoint_source))
+                stage = "vocabulary lookup"
                 vocab_file = str(cached_path(vocab_source))
+                stage = "Vocos loading"
                 vocoder = load_vocoder(device=device)
+                stage = "F5 model loading"
+                # The vendor loader maps both the checkpoint and the network to
+                # its device. Deserialize on CPU so only the finished model uses VRAM.
                 model = load_model(
                     DiT,
                     self._profile.model_config,
                     checkpoint_file,
                     vocab_file=vocab_file,
                     use_ema=True,
-                    device=device,
+                    device="cpu",
                 )
+                if device == "cuda":
+                    stage = "F5 model transfer to CUDA"
+                    # Match F5's dtype policy, including FP32 on Pascal.
+                    half = torch.cuda.get_device_capability()[0] >= 7 and not (
+                        torch.cuda.get_device_name().endswith("[ZLUDA]")
+                    )
+                    model = model.to(device=device, dtype=torch.float16 if half else torch.float32)
+                stage = "voice and reference audio loading"
                 contexts = self._load_voice_contexts(
                     preprocess_ref_audio_text,
                     resolve_reference_audio=lambda source: str(cached_path(source)),
                 )
                 if self._profile.uses_ipa_inference:
+                    stage = "reference audio and phoneme preparation"
                     contexts = self._prepare_v2_voice_contexts(
                         contexts,
                         target_rms=target_rms,
@@ -165,10 +233,8 @@ class F5Backend:
                     )
         except BackendError:
             raise
-        except Exception:
-            raise BackendError(
-                f"Unable to load {self._profile.backend_id} on the requested device"
-            ) from None
+        except Exception as err:
+            raise _load_error(stage, device, self._profile.backend_id, err) from None
 
         self._torch = torch
         self._resolved_device = device

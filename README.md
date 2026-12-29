@@ -244,8 +244,18 @@ services:
 ```
 
 For Pascal GPUs, use `ghcr.io/zen3515/thtts:cuda126-sm61` (also tagged
-`pascal`); it remains `linux/amd64` only. Configure NVIDIA Container Toolkit
-on the host before requesting a GPU.
+`pascal`) on `linux/amd64`. Configure NVIDIA Container Toolkit on the host
+and grant the container GPU access with `--gpus all` or Compose `gpus: all`.
+
+Both images include the FFmpeg 5 shared libraries used by TorchAudio. The
+build tests audio decoding, Thai and English phonemes, and Vocos features
+offline. The container health check uses `THTTS_PORT`.
+
+F5 loads the checkpoint in system RAM before transferring the model to the
+GPU to reduce peak GPU memory use. With `THTTS_DEVICE=auto`, a CUDA memory
+or compatibility error during startup triggers one CPU retry. To require
+GPU execution, set `THTTS_DEVICE=cuda`. Check the `TTS backend ready` log
+for the selected device. Model and cache errors report the failed load step.
 
 Wyoming TCP has no built-in authentication or TLS. Bind it to a trusted local
 network, firewall it, or put an appropriate authenticated tunnel/proxy in front

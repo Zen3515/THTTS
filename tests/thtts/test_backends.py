@@ -92,11 +92,20 @@ def test_f5_explicit_missing_voices_file_fails_closed(tmp_path) -> None:
         backend._load_voice_contexts(lambda audio, text: (audio, text))  # type: ignore[attr-defined]
 
 
-def test_f5_loader_passes_resolved_device_to_vendor_modules(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(("major", "dtype"), [(6, "float32"), (8, "float16")])
+def test_f5_loader_stages_checkpoint_on_cpu_before_cuda_transfer(
+    monkeypatch: pytest.MonkeyPatch, major: int, dtype: str
 ) -> None:
     calls: dict[str, object] = {}
-    fake_torch = SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: True))
+    fake_torch = SimpleNamespace(
+        cuda=SimpleNamespace(
+            is_available=lambda: True,
+            get_device_capability=lambda: (major, 1),
+            get_device_name=lambda: "GPU",
+        ),
+        float16="float16",
+        float32="float32",
+    )
     fake_cached_path = ModuleType("cached_path")
     fake_cached_path.cached_path = lambda source: f"cached:{source}"
     fake_infer = ModuleType("f5_tts.infer.utils_infer")
@@ -112,7 +121,7 @@ def test_f5_loader_passes_resolved_device_to_vendor_modules(
 
     def load_model(model_class, model_config, checkpoint, *, vocab_file, use_ema, device):
         calls["model"] = (model_class, model_config, checkpoint, vocab_file, use_ema, device)
-        return object()
+        return SimpleNamespace(to=lambda **kwargs: calls.setdefault("transfer", kwargs))
 
     fake_infer.load_model = load_model
     fake_infer.preprocess_ref_audio_text = lambda audio, text: (audio, text)
@@ -127,9 +136,74 @@ def test_f5_loader_passes_resolved_device_to_vendor_modules(
     backend._load_sync()  # type: ignore[attr-defined]
 
     assert calls["vocoder_device"] == "cuda"
-    assert calls["model"][-1] == "cuda"  # type: ignore[index]
+    assert calls["model"][-1] == "cpu"  # type: ignore[index]
+    assert calls["transfer"] == {"device": "cuda", "dtype": dtype}
     assert backend._contexts["default"].reference_audio.startswith("cached:hf://")  # type: ignore[attr-defined]
     assert backend.resolved_device == "cuda"
+
+
+@pytest.mark.parametrize(
+    ("device", "failure", "retry"),
+    [
+        ("auto", "CUDA out of memory", True),
+        ("auto", "CUDA error: no kernel image is available", True),
+        ("cuda", "CUDA out of memory", False),
+        ("auto", "PytorchStreamReader failed", False),
+    ],
+)
+def test_f5_only_retries_device_failures_in_auto_mode(monkeypatch, device, failure, retry):
+    import torch
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr("cached_path.cached_path", lambda source: source)
+    calls = []
+
+    def load_vocoder(*, device):
+        calls.append(device)
+        if device == "cuda":
+            raise RuntimeError(failure)
+        return object()
+
+    monkeypatch.setattr("f5_tts.infer.utils_infer.load_vocoder", load_vocoder)
+    monkeypatch.setattr("f5_tts.infer.utils_infer.load_model", lambda *args, **kwargs: object())
+    monkeypatch.setattr(
+        "f5_tts.infer.utils_infer.preprocess_ref_audio_text", lambda audio, text: (audio, text)
+    )
+    backend = F5Backend(Settings(backend="f5-v1", device=device))
+    if retry:
+        backend._load_sync()
+        assert calls == ["cuda", "cpu"]
+        assert backend.resolved_device == backend._inference_defaults["device"] == "cpu"
+    else:
+        with pytest.raises(BackendError):
+            backend._load_sync()
+        assert calls == ["cuda"]
+        assert backend._model is None
+
+
+@pytest.mark.parametrize(
+    ("cause", "expected"),
+    [
+        (PermissionError("private path"), "PermissionError"),
+        (RuntimeError("CUDA out of memory private path"), "insufficient memory"),
+        (RuntimeError("PytorchStreamReader failed private path"), "incomplete or invalid model"),
+    ],
+)
+def test_f5_startup_errors_identify_step_without_private_details(monkeypatch, cause, expected):
+    monkeypatch.setattr("cached_path.cached_path", lambda source: source)
+
+    def fail(*, device):
+        raise cause
+
+    monkeypatch.setattr("f5_tts.infer.utils_infer.load_vocoder", fail)
+    backend = F5Backend(Settings(backend="f5-v2", device="cpu"))
+    with pytest.raises(BackendError) as error:
+        backend._load_sync()
+    message = str(error.value)
+    assert "f5-v2 on cpu during Vocos loading" in message
+    assert expected in message
+    assert "private path" not in message
 
 
 def test_f5_inference_suppresses_vendor_source_text_output(

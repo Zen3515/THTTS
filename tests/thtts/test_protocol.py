@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import signal
 from functools import partial
 
 import numpy as np
@@ -13,9 +14,11 @@ from wyoming.info import Describe, Info
 from wyoming.server import AsyncServer
 from wyoming.tts import Synthesize, SynthesizeChunk, SynthesizeStart, SynthesizeStop
 
+from thtts.__main__ import _serve_until_cancelled
 from thtts.backends.base import BackendMetadata, SynthesisResult, VoiceMetadata
 from thtts.config import StreamSettings
 from thtts.handler import TtsEventHandler
+from thtts.healthcheck import build_parser, check
 from thtts.info import make_info
 
 
@@ -45,14 +48,14 @@ class _ProtocolBackend:
         )
 
 
-async def _start_server() -> tuple[AsyncServer, int]:
+async def _start_server(*, timeout: float = 30.0) -> tuple[AsyncServer, int]:
     backend = _ProtocolBackend()
     server = AsyncServer.from_uri("tcp://127.0.0.1:0")
     factory = partial(
         TtsEventHandler,
         make_info(backend),
         backend,
-        stream_settings=StreamSettings(),
+        stream_settings=StreamSettings(idle_timeout_seconds=timeout),
     )
     await server.start(factory)
     listener = server._server
@@ -65,6 +68,130 @@ async def _stop_server(server: AsyncServer) -> None:
     await server.stop()
     if listener is not None:
         await listener.wait_closed()
+
+
+def test_healthcheck_uses_listener_defaults_and_explicit_overrides(monkeypatch) -> None:
+    monkeypatch.setenv("THTTS_PORT", "12203")
+    for bind, target in [("0.0.0.0", "127.0.0.1"), ("::", "::1"), ("127.0.0.2", "127.0.0.2")]:
+        monkeypatch.setenv("THTTS_HOST", bind)
+        args = build_parser().parse_args([])
+        assert (args.host, args.port) == (target, 12203)
+    args = build_parser().parse_args(["--host", "localhost", "--port", "10200"])
+    assert (args.host, args.port) == ("localhost", 10200)
+
+
+@pytest.mark.asyncio
+async def test_healthcheck_requires_an_installed_voice() -> None:
+    async def respond(reader, writer):
+        try:
+            await async_read_event(reader)
+            await async_write_event(reply.event(), writer)
+        finally:
+            writer.close()
+
+    async with await asyncio.start_server(respond, "127.0.0.1", 0) as listener:
+        port = listener.sockets[0].getsockname()[1]
+        reply = Info()
+        assert not await check("127.0.0.1", port, 1)
+        reply = make_info(_ProtocolBackend())
+        assert await check("127.0.0.1", port, 1)
+        reply.tts[0].voices[0].installed = False
+        assert not await check("127.0.0.1", port, 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("grace", "state"), [(0, "stalled"), (0.03, "stalled"), (15, "idle"), (15, "stream")]
+)
+async def test_shutdown_drains_only_active_speech(monkeypatch, grace, state):
+    loop = asyncio.get_running_loop()
+    callbacks = {}
+    ready = asyncio.Event()
+
+    def register(signum, callback):
+        callbacks[signum] = callback
+        ready.set()
+
+    monkeypatch.setattr(loop, "add_signal_handler", register)
+    monkeypatch.setattr(loop, "remove_signal_handler", callbacks.pop)
+    server = AsyncServer.from_uri("tcp://127.0.0.1:0")
+    backend = _ProtocolBackend()
+    factory = partial(
+        TtsEventHandler, make_info(backend), backend, stream_settings=StreamSettings()
+    )
+    serving = asyncio.create_task(
+        _serve_until_cancelled(server, factory, shutdown_grace_seconds=grace)
+    )
+    await asyncio.wait_for(ready.wait(), 2)
+    port = server._server.sockets[0].getsockname()[1]
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    try:
+        if state != "idle":
+            await async_write_event(SynthesizeStart().event(), writer)
+        # An info reply confirms the server has processed the preceding start.
+        await async_write_event(Describe().event(), writer)
+        assert Info.is_type((await async_read_event(reader)).type)
+        callbacks[signal.SIGTERM]()
+        if state == "stream":
+            await asyncio.sleep(0)
+            assert not server._server.is_serving()
+            await async_write_event(SynthesizeChunk(text="ขอบคุณครับ").event(), writer)
+            await async_write_event(SynthesizeStop().event(), writer)
+            for expected in ("audio-start", "audio-chunk", "audio-stop", "synthesize-stopped"):
+                assert (await asyncio.wait_for(async_read_event(reader), 1)).type == expected
+        await asyncio.wait_for(asyncio.shield(serving), timeout=1)
+        assert await asyncio.wait_for(reader.read(), timeout=1) == b""
+        assert not server._handlers
+    finally:
+        writer.close()
+        await writer.wait_closed()
+        await asyncio.wait_for(serving, timeout=2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("frame", "expected"),
+    [
+        (b'{"type":"synthesize","data_length":1048577}\n', "tts-invalid-event"),
+        (b'{"type":"synthesize","payload_length":1048577}\n', "tts-invalid-event"),
+        (b'{"type":"describe","data_length":true}\n', "tts-invalid-event"),
+        (b'{"type":"describe","data_length":2}\n[]', "tts-invalid-event"),
+        (b'{"type":"synthesize","data_length":8}\n{', "tts-timeout"),
+        (b'{"type":', "tts-timeout"),
+    ],
+)
+async def test_invalid_or_stalled_frame_closes_only_that_connection(frame, expected):
+    server, port = await _start_server(timeout=0.1)
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    try:
+        writer.write(frame)
+        await writer.drain()
+        result = await asyncio.wait_for(async_read_event(reader), timeout=1)
+        assert result is not None and result.type == "error"
+        assert result.data["code"] == expected
+        assert await asyncio.wait_for(reader.read(), timeout=1) == b""
+        assert await check("127.0.0.1", port, 1)
+    finally:
+        writer.close()
+        await writer.wait_closed()
+        await _stop_server(server)
+
+
+@pytest.mark.asyncio
+async def test_idle_connection_and_fragmented_event_remain_supported():
+    server, port = await _start_server(timeout=0.1)
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    try:
+        await asyncio.sleep(0.15)
+        for packet in (b'{"type":"des', b'cribe","data_length":2}\n{', b"}"):
+            writer.write(packet)
+            await writer.drain()
+            await asyncio.sleep(0)
+        assert Info.is_type((await asyncio.wait_for(async_read_event(reader), 1)).type)
+    finally:
+        writer.close()
+        await writer.wait_closed()
+        await _stop_server(server)
 
 
 @pytest.mark.asyncio

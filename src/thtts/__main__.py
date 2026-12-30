@@ -8,7 +8,7 @@ import signal
 from collections.abc import Sequence
 from functools import partial
 
-from wyoming.server import AsyncServer
+from wyoming.server import AsyncServer, AsyncTcpServer
 
 from .backends.base import BackendError
 from .cli import parse_settings
@@ -36,7 +36,7 @@ async def main(argv: Sequence[str] | None = None) -> None:
     await backend.load()
     _LOGGER.info("TTS backend ready: device=%s", backend.resolved_device)
 
-    server = AsyncServer.from_uri(f"tcp://{settings.host}:{settings.port}")
+    server = AsyncTcpServer(settings.host.strip("[]"), settings.port)
     handler_factory = partial(
         TtsEventHandler,
         make_info(backend),
@@ -52,6 +52,8 @@ async def _serve_until_cancelled(
     server: AsyncServer, handler_factory: object, *, shutdown_grace_seconds: float
 ) -> None:
     """Stop accepting work on SIGTERM/SIGINT and close active connections."""
+
+    from .handler import TtsEventHandler
 
     await server.start(handler_factory)  # type: ignore[arg-type]
     _LOGGER.info("Serving Wyoming TTS")
@@ -72,16 +74,26 @@ async def _serve_until_cancelled(
         listener = getattr(server, "_server", None)
         if listener is not None:
             listener.close()
-            await listener.wait_closed()
-        handlers = getattr(server, "_handlers", {})
-        if shutdown_grace_seconds and handlers:
-            _LOGGER.info(
-                "Allowing active Wyoming requests up to %ss to finish", shutdown_grace_seconds
-            )
-            deadline = asyncio.get_running_loop().time() + shutdown_grace_seconds
-            while handlers and asyncio.get_running_loop().time() < deadline:
-                await asyncio.sleep(0.05)
-        await server.stop()
+        for handler in server._handlers.values():
+            if isinstance(handler, TtsEventHandler):
+                handler.begin_shutdown()
+
+        async def drain() -> None:
+            # On Python 3.12 wait_closed() also waits for accepted sockets.
+            # Include it in the grace period, alongside the handler tasks.
+            if listener is not None:
+                await listener.wait_closed()
+            await asyncio.gather(*server._handlers, return_exceptions=True)
+
+        try:
+            await asyncio.wait_for(drain(), timeout=shutdown_grace_seconds)
+        except asyncio.TimeoutError:
+            _LOGGER.info("Closing remaining Wyoming connections after shutdown grace period")
+            handlers = list(server._handlers)
+            await server.stop()
+            for task in handlers:
+                task.cancel()
+            await asyncio.gather(*handlers, return_exceptions=True)
 
 
 def run(argv: Sequence[str] | None = None) -> None:

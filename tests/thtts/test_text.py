@@ -48,8 +48,8 @@ def test_invisible_characters_do_not_break_units_or_hide_thai_endings() -> None:
     segmenter = TextSegmenter(15, 48, 180)
     message = "ความเร็ว 60 ก\u200bม./ชม. ครั\ufeffบ ✅"
     parts = [part for char in message for part in segmenter.add(char)]
-    assert parts == []
-    assert segmenter.idle_flush() == ["ความเร็ว 60 กม./ชม. ครับ"]
+    assert parts == ["ความเร็ว 60 กม./ชม. ครับ"]
+    assert segmenter.idle_flush() == []
     assert segmenter.final_flush() == []
     assert segmenter.add("28°C🌡️") == []
     assert segmenter.final_flush("30°C") == ["28°C 30°C"]
@@ -85,12 +85,25 @@ def test_idle_thai_period_allows_a_later_decimal_without_speaking_a_dot() -> Non
 
 def test_stream_starts_at_a_confirmed_clause_before_the_length_target() -> None:
     segmenter = TextSegmenter(15, 48, 180)
-    assert segmenter.add("เรียบร้อยครับ ") == []
-    assert segmenter.add("ตอนนี้") == ["เรียบร้อยครับ"]
+    assert segmenter.add("เรียบร้อยครับ ") == ["เรียบร้อยครับ"]
+    assert segmenter.add("ตอนนี้") == []
     assert segmenter.final_flush() == ["ตอนนี้"]
     assert segmenter.add("The kitchen light is on,") == ["The kitchen light is on,"]
     assert segmenter.add(" the total is now 1,") == []
     assert segmenter.add("234.50 baht!") == ["the total is now 1,234.50 baht!"]
+
+
+def test_space_confirms_thai_ending_without_splitting_an_unfinished_word() -> None:
+    segmenter = TextSegmenter(15, 48, 180)
+    assert segmenter.add("ได้ครับ") == []
+    assert segmenter.add("ผม") == []
+    assert segmenter.add(" ") == ["ได้ครับผม"]
+    assert segmenter.idle_flush() == []
+    parts = segmenter.add("ๆ!") + segmenter.final_flush()
+    assert "ได้ครับผม" + "".join(map(preprocess_f5_text, parts)) == preprocess_f5_text("ได้ครับผม ๆ!")
+    assert segmenter.add("อุณหภูมิ 26.5 ") == []
+    assert segmenter.add("°C ค่ะ ") == ["อุณหภูมิ 26.5 °C ค่ะ"]
+    assert segmenter.final_flush() == []
 
 
 def test_long_terminated_chunk_uses_an_early_break_and_preserves_the_rest() -> None:

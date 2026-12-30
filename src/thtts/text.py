@@ -25,8 +25,8 @@ _MULTISPACE_PATTERN = re.compile(r"[ \t\u00A0]{2,}")
 # Thai text can run directly into a leading decimal ("ประมาณ.5"). Hold
 # the final dot for lookahead or synthesize-stop, as for a dot after a digit.
 _SENTENCE_END = re.compile(r"(?:(?<=[A-Za-z])\.(?!\d)|\.(?=[^\d])|[!?…।ฯ\n])+")
-# A space and the start of another word confirm a Thai sentence boundary.
-# Without that lookahead, wait for a pause (ครับ may continue as ครับผม).
+# A space confirms a Thai ending. Without it, wait for a pause
+# because the next packet can still extend ครับ to ครับผม.
 _THAI_ENDING = r"(?:ครับผม|ครับ|ค่ะ|(?:นะ|ไหม)คะ)"
 _IDLE_ENDING = re.compile(rf"{_THAI_ENDING}\Z")
 _CLAUSE_END = re.compile(rf"(?P<ending>{_THAI_ENDING})(?=\s+[^\sๆ.!?…])|(?<!\d)[,，;]")
@@ -181,6 +181,10 @@ class TextSegmenter:
                 start += 1
 
         self._buffer = self._buffer[start:].lstrip()
+        # A chunk can stop right after the separating space. Start synthesis
+        # now, retaining the same late ๆ handling as an idle flush.
+        if not final and self._buffer[-1:].isspace() and _IDLE_ENDING.search(self._buffer.rstrip()):
+            ready.extend(self.idle_flush())
         return ready
 
     def _next_cut(self, window: str, *, final: bool) -> int:

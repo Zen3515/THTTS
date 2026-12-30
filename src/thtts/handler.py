@@ -32,6 +32,7 @@ from .backends.base import (
     UnknownVoiceError,
 )
 from .config import StreamSettings
+from .protocol import read_frame
 from .text import TextSegmenter
 
 _LOGGER = logging.getLogger(__name__)
@@ -53,6 +54,8 @@ class TtsEventHandler(AsyncEventHandler):
         self._info_event = wyoming_info.event()
         self._backend = backend
         self._stream_settings = stream_settings
+        self._draining = False
+        self._in_frame = False
         self._streaming = False
         self._voice_name: str | None = None
         self._segmenter: TextSegmenter | None = None
@@ -66,6 +69,42 @@ class TtsEventHandler(AsyncEventHandler):
         self._stream_closing = False
         self._state_lock = asyncio.Lock()
         self._write_lock = asyncio.Lock()
+
+    def begin_shutdown(self) -> None:
+        """Let one in-flight reply finish without accepting another."""
+        self._draining = True
+        if not self._in_frame and not self._streaming:
+            self.writer.close()
+
+    async def run(self) -> None:
+        """Allow idle connections but bound the time to finish a started frame."""
+        self._is_running = True
+        try:
+            while self._is_running and (self._streaming or not self._draining):
+                first = await self.reader.read(1)
+                if not first or self.writer.is_closing():
+                    break
+                self._in_frame = True
+                try:
+                    event = await asyncio.wait_for(
+                        read_frame(self.reader, first), self._stream_settings.idle_timeout_seconds
+                    )
+                except asyncio.TimeoutError:
+                    await self._reset()
+                    await self._write_error("Incomplete Wyoming event", "tts-timeout")
+                    break
+                except (ValueError, RecursionError):
+                    await self._reset()
+                    await self._write_error("Invalid Wyoming frame", "tts-invalid-event")
+                    break
+                if not await self.handle_event(event):
+                    break
+                self._in_frame = False
+        except (asyncio.IncompleteReadError, ConnectionError):
+            _LOGGER.debug("Wyoming client disconnected")
+        finally:
+            await self.disconnect()
+            self.writer.close()
 
     async def handle_event(self, event: Event) -> bool:
         try:

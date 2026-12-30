@@ -38,6 +38,6 @@ ENV THTTS_HOST=0.0.0.0
 ENV THTTS_PORT=10200
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=90s --retries=3 \
-  CMD thtts-healthcheck --host 127.0.0.1 --port "${THTTS_PORT:-10200}" --timeout 3
+  CMD ["thtts-healthcheck", "--timeout", "3"]
 
 ENTRYPOINT ["/usr/bin/tini", "--", "./entrypoint.sh"]

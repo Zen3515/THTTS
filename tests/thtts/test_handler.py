@@ -320,12 +320,29 @@ async def test_formatting_chunks_do_not_restart_a_pending_speech_timer() -> None
     backend = _FakeBackend()
     handler = _Handler(backend)
     await handler.handle_event(SynthesizeStart().event())
-    await handler.handle_event(SynthesizeChunk(text="เรียบร้อยครับ").event())
+    await handler.handle_event(SynthesizeChunk(text="อุณหภูมิ").event())
     timer = handler._idle_task
     assert timer is not None
     for decoration in ("", " ", "😊", "\u200b", " "):
         await handler.handle_event(SynthesizeChunk(text=decoration).event())
         assert handler._idle_task is timer
+    await handler.handle_event(SynthesizeStop().event())
+    assert backend.calls == [("อุณหภูมิ", None)]
+
+
+@pytest.mark.asyncio
+async def test_space_after_thai_ending_starts_synthesis_and_cancels_idle_timer() -> None:
+    backend = _FakeBackend()
+    handler = _Handler(backend)
+    await handler.handle_event(SynthesizeStart().event())
+    await handler.handle_event(SynthesizeChunk(text="เรียบร้อยครับ").event())
+    timer = handler._idle_task
+    assert timer is not None
+    await handler.handle_event(SynthesizeChunk(text=" ").event())
+    assert timer.cancelled()
+    assert handler._idle_task is None
+    await asyncio.sleep(0)
+    assert backend.calls == [("เรียบร้อยครับ", None)]
     await handler.handle_event(SynthesizeStop().event())
     assert backend.calls == [("เรียบร้อยครับ", None)]
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import sys
 from types import ModuleType, SimpleNamespace
 
@@ -98,8 +99,10 @@ def test_f5_loader_stages_checkpoint_on_cpu_before_cuda_transfer(
 ) -> None:
     calls: dict[str, object] = {}
     fake_torch = SimpleNamespace(
+        random=SimpleNamespace(fork_rng=lambda *, devices: contextlib.nullcontext()),
         cuda=SimpleNamespace(
             is_available=lambda: True,
+            current_device=lambda: 0,
             get_device_capability=lambda: (major, 1),
             get_device_name=lambda: "GPU",
         ),
@@ -131,6 +134,11 @@ def test_f5_loader_stages_checkpoint_on_cpu_before_cuda_transfer(
     monkeypatch.setitem(sys.modules, "cached_path", fake_cached_path)
     monkeypatch.setitem(sys.modules, "f5_tts.infer.utils_infer", fake_infer)
     monkeypatch.setitem(sys.modules, "f5_tts.model", fake_model)
+    warmups = []
+    monkeypatch.setattr(
+        "thtts.backends.f5.custom_infer_process",
+        lambda *args, **kwargs: warmups.append(kwargs),
+    )
 
     backend = F5Backend(Settings(backend="f5-v1", device="cuda"))
     backend._load_sync()  # type: ignore[attr-defined]
@@ -138,6 +146,10 @@ def test_f5_loader_stages_checkpoint_on_cpu_before_cuda_transfer(
     assert calls["vocoder_device"] == "cuda"
     assert calls["model"][-1] == "cpu"  # type: ignore[index]
     assert calls["transfer"] == {"device": "cuda", "dtype": dtype}
+    assert len(warmups) == 1
+    assert warmups[0]["device"] == "cuda"
+    assert warmups[0]["nfe_step"] == 2
+    assert backend._inference_defaults["nfe_step"] == 24
     assert backend._contexts["default"].reference_audio.startswith("cached:hf://")  # type: ignore[attr-defined]
     assert backend.resolved_device == "cuda"
 

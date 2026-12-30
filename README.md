@@ -97,8 +97,10 @@ With `synthesize-start`/`synthesize-chunk`/`synthesize-stop`, THTTS can send
 audio while the client is still sending text. An unambiguous sentence ending
 starts synthesis immediately. A clause break such as a comma can start a
 longer reply early. THTTS also recognizes Thai endings such as `ครับ` and
-`ค่ะ` when the next word follows a space or after a 220 ms pause. A pause
-inside a word or a decimal such as `28.` leaves it buffered for more text.
+`ค่ะ` as soon as a separating space arrives, even if the next word has
+yet to arrive. Without a space it waits for a 220 ms pause, so `ครับ` can
+still become `ครับผม`. A pause inside a word or a decimal such as `28.`
+leaves it buffered for more text.
 
 Both streamed and one-shot `synthesize` requests send audio as each segment
 finishes. Each model generates a whole segment before sending its first
@@ -129,6 +131,16 @@ share the model with other admitted requests and wait for their turn.
 New requests over the limit receive `tts-busy`. If the worker waits for
 another segment for 30 seconds, it releases its slot. A resumed stream
 keeps its audio state and applies for a new slot under the same limits.
+
+Connections can stay idle between events. Once a client starts a Wyoming
+frame it must finish within `THTTS_STREAM_IDLE_TIMEOUT_SECONDS` (30 seconds by
+default). Each declared JSON data or binary payload section is limited to
+1 MiB. Send longer replies as a sequence of text chunks. A malformed or
+incomplete frame closes that connection.
+
+On shutdown, idle connections close immediately. An active reply can finish
+within `THTTS_SHUTDOWN_GRACE_SECONDS` (15 seconds by default). Set the container
+stop timeout longer than this grace period to allow time for process cleanup.
 
 One-shot requests end with `audio-stop` even on empty results or errors.
 After an invalid chunk or synthesis failure, the handler ignores further
@@ -266,13 +278,18 @@ and grant the container GPU access with `--gpus all` or Compose `gpus: all`.
 
 Both images include the FFmpeg 5 shared libraries used by TorchAudio. The
 build tests audio decoding, Thai and English phonemes, and Vocos features
-offline. The container health check uses `THTTS_PORT`.
+offline. The container and standalone health checks follow `THTTS_HOST` and `THTTS_PORT`.
+Wildcard listeners use the corresponding loopback address. The probe requires
+an installed TTS service with at least one installed voice.
 
 F5 loads the checkpoint in system RAM before transferring the model to the
 GPU to reduce peak GPU memory use. With `THTTS_DEVICE=auto`, a CUDA memory
 or compatibility error during startup triggers one CPU retry. To require
 GPU execution, set `THTTS_DEVICE=cuda`. Check the `TTS backend ready` log
-for the selected device. Model and cache errors report the failed load step.
+for the selected device. Before reporting readiness, CUDA runs a short
+two-step F5 synthesis with the first configured voice and discards the
+audio. This moves initialization into startup. Actual replies still use
+the configured sampling steps. Model and cache errors report the failed load step.
 
 Wyoming TCP has no built-in authentication or TLS. Bind it to a trusted local
 network, firewall it, or put an appropriate authenticated tunnel/proxy in front

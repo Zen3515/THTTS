@@ -231,6 +231,9 @@ class F5Backend:
                         target_rms=target_rms,
                         device=device,
                     )
+                if device == "cuda":
+                    stage = "F5 CUDA warm-up"
+                    self._warm_up_cuda(torch, model, vocoder, next(iter(contexts.values())))
         except BackendError:
             raise
         except Exception as err:
@@ -254,6 +257,25 @@ class F5Backend:
             "fix_duration": fix_duration,
             "device": device,
         }
+
+    def _warm_up_cuda(self, torch: Any, model: Any, vocoder: Any, context: _VoiceContext) -> None:
+        """Initialize sampling and Vocos before advertising readiness."""
+        # Use a short local phrase and discard the result. Preserve the RNG
+        # state and the configured step count for real requests.
+        with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
+            custom_infer_process(
+                context.reference_audio,
+                context.reference_text,
+                preprocess_f5_text("สวัสดีครับ"),
+                model,
+                vocoder,
+                device="cuda",
+                use_ipa=self._profile.uses_ipa_inference,
+                prepared_reference=context.prepared_reference,
+                nfe_step=2,
+                show_info=lambda _: None,
+                progress=None,
+            )
 
     def _prepare_v2_voice_contexts(
         self,
